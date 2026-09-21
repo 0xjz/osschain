@@ -1,0 +1,27 @@
+{
+"hashes": {
+"0702d84322cf790c33bfadaa541bdb75082b9a0563cf5c50207abe4d3cb4db17": "gnulib:m4/build-to-host.m4",
+"331a4432631bec49fb8a1a65b08d5ec469573fe6bf8dc0d6dfed57f1e374f085": "gnulib:m4/build-to-host.m4",
+"39ee36de90caef942dcfe2982896e3570ef323649aa02afed5c49d8c09990b81": "gnulib:m4/build-to-host.m4",
+"47cbb184c0ec813988d7c5a09c970f27d47c991774bc76cba3b0c753fc89f1f2": "gnulib:m4/build-to-host.m4",
+"6b324f7423488dfa086b23cadca0957ec53e2f7bfc3779f12950748ff6bc7d71": "gnulib:m4/build-to-host.m4",
+"807c3b04361ec62891171b7608eac33c21949a83f1481ac21f90ef97eda336cf": "gnulib:m4/build-to-host.m4",
+"8307c1f05ec9d5b8da3e3e5af369ed91b9209e517c632d8a95c7c2aa32650ec5": "gnulib:m4/build-to-host.m4",
+"b2261ee50f116d42c796b79593480a4368327d912bc63ef6cba145229358abff": "gnulib:m4/build-to-host.m4",
+"be57f1a8841d574a25328e381afead43ae9023d786c53e60bf68740daba115ad": "gnulib:m4/build-to-host.m4",
+"caf4c02115f20fb9a756361f133cfd12f19afb4b59115e6b99ec9c9766138a68": "gnulib:m4/build-to-host.m4",
+"d1589a4d877c9d8f0bff634404e42592858cf06e706422df531f239e6454a1c4": "gnulib:m4/build-to-host.m4"
+},
+"serials": {
+"build-to-host.m4": [
+1,
+2,
+3,
+4,
+5
+]
+},
+"sources": {
+"gnulib": "fixture"
+}
+}
