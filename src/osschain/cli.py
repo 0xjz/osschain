@@ -79,9 +79,7 @@ def _resolve_targets(args: argparse.Namespace) -> tuple[Path, Path, str]:
     elif args.archive:
         archive = fetch_archive(args.archive, offline=args.offline)
     else:
-        sources = ubuntu.load_sources(
-            ubuntu.fetch_index(args.suite, args.component, "Sources", offline=args.offline)
-        )
+        sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
         source = sources.get(args.package)
         if source is None:
             raise UsageError(f"{args.package} is not in {args.suite}/{args.component} Sources")
@@ -156,9 +154,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     else:
         from .collect import ubuntu
 
-        sources = ubuntu.load_sources(
-            ubuntu.fetch_index(args.suite, args.component, "Sources", offline=args.offline)
-        )
+        sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
         source = sources.get(args.package)
         if source is None:
             raise UsageError(f"{args.package} is not in {args.suite}/{args.component} Sources")
@@ -209,17 +205,15 @@ def _sweep_targets(args, ubuntu, sources) -> list[tuple[str, str]]:
         binary_to_source: dict[str, str] = {}
         for component in ("main", "universe"):
             try:
-                index = ubuntu.fetch_index(args.suite, component, "Packages", offline=args.offline)
+                pocketed = ubuntu.load_suite_binaries(args.suite, component, offline=args.offline)
             except (FileNotFoundError, OSError):
                 continue
-            for name, binary in ubuntu.load_binaries(index).items():
+            for name, binary in pocketed.items():
                 binary_to_source.setdefault(name, binary.source)
         ranked = popcon.top_source_packages(entries, binary_to_source, args.top)
         return [(name, "") for name in ranked if name in sources]
 
-    binaries = ubuntu.load_binaries(
-        ubuntu.fetch_index(args.suite, args.component, "Packages", offline=args.offline)
-    )
+    binaries = ubuntu.load_suite_binaries(args.suite, args.component, offline=args.offline)
     from .analyze import population as pop
 
     cache: dict[str, ubuntu.DebContents] = {}
@@ -238,9 +232,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     """Run T1b across a scope and report what changed since last time."""
     from .collect import ubuntu
 
-    sources = ubuntu.load_sources(
-        ubuntu.fetch_index(args.suite, args.component, "Sources", offline=args.offline)
-    )
+    sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
     targets = _sweep_targets(args, ubuntu, sources)
     print(f"{args.suite}/{args.component}: {len(targets)} packages in scope '{args.scope}'\n")
 
@@ -327,12 +319,8 @@ def _cmd_population(args: argparse.Namespace) -> int:
     from .analyze import population
     from .collect import ubuntu
 
-    binaries = ubuntu.load_binaries(
-        ubuntu.fetch_index(args.suite, args.component, "Packages", offline=args.offline)
-    )
-    sources = ubuntu.load_sources(
-        ubuntu.fetch_index(args.suite, args.component, "Sources", offline=args.offline)
-    )
+    binaries = ubuntu.load_suite_binaries(args.suite, args.component, offline=args.offline)
+    sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
     print(f"{args.suite}/{args.component}: {len(sources)} source, {len(binaries)} binary packages")
 
     cache: dict[str, ubuntu.DebContents] = {}

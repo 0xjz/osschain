@@ -9,7 +9,7 @@ ethical constraints that bound what this tool is allowed to do.
 ## Status
 
 **M1 (XZ back-test) passes** - T1 integrity checking.
-**M2 (population selection) complete** - 52 monitored source packages from Ubuntu
+**M2 (population selection) complete** - 75 monitored source packages from Ubuntu
 noble/main, derived from the archive's own DT_NEEDED link graph.
 **M3 in progress** - T1b (corpus-only attribution) done; see
 [`docs/m3-t1b.md`](docs/m3-t1b.md) for the derivation and the remaining queue.
@@ -70,7 +70,7 @@ and exits 1 when anything is new - so a cron entry stays quiet until something
 changes:
 
 ```
-52 scanned, 34 clean, 34 open, 0 new
+75 scanned, 57 clean, 34 open, 0 new
 ```
 
 `queue` is a terminal reader over SQLite. It never scans or fetches; the sweep
@@ -78,7 +78,7 @@ does that on its own schedule. The only thing it writes is a triage decision.
 
 ```
 ┌─ osschain · noble ─────────────┬─ m4/pkg.m4 ───────────────────────────────┐
-│ 52 pkgs · 34 open · 0 new      │ HIGH · archive_only_macro_novel_content    │
+│ 75 pkgs · 34 open · 0 new      │ HIGH · archive_only_macro_novel_content    │
 │ ▸ !  example-a         7       │ example-d 2.3.7 · ring1 · upstream         │
 │   !  example-b         5       │ ────────────────────────────────────────── │
 │   !  example-c   ring0 3       │ 79 of 118 lines appear in no published     │
@@ -159,11 +159,21 @@ tarballs.
 
 ## The M2 result
 
-52 source packages, with `xz-utils` recovered (Ring 0, bus factor 1, top-1 share
-0.95). Coverage is capped at 74.4%: 17.5% of candidates are native packages with
-no upstream artifact to diff, and 8.1% ship an orig tarball built by the
-maintainer - including `xz-utils 5.6.1+really5.4.5`, the distribution's response
-to the very CVE this project models.
+75 source packages, with `xz-utils` recovered (Ring 0, bus factor 1, top-1 share
+0.95). The first run produced 52; adding `Priority: standard` to Ring 1 raised it,
+the original definition having undershot a default install by 99 source packages.
+
+Coverage is capped at 74.4%: 17.5% of candidates are native packages with no
+upstream artifact to diff, and 8.1% ship an orig tarball built by the maintainer -
+including `xz-utils 5.6.1+really5.4.5`, the distribution's response to the very CVE
+this project models.
+
+A suite is read as all of its pockets. The release pocket is frozen at release day,
+so `-updates` and `-security` are overlaid onto it and the highest version wins -
+otherwise the scan examines bytes that are no longer installed anywhere. Seventeen
+months into noble, 865 source packages in `main` have moved on and 480 of those to
+a different orig tarball.
 
 `docs/m2-population.md` covers why upstream-repository resolution, not the
-selection criteria, turned out to be the binding constraint.
+selection criteria, turned out to be the binding constraint, and what reading the
+pockets revealed about where the population's remaining blind spot actually is.

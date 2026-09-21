@@ -345,7 +345,7 @@ osschain queue
 
 ```text
 ┌─ osschain · noble ─────────────┬─ m4/build-to-host.m4 ──────────────────────┐
-│ 52 pkgs · 19 open · 1 critical │ CRITICAL · archive_only_macro_novel_content │
+│ 75 pkgs · 19 open · 1 critical │ CRITICAL · archive_only_macro_novel_content │
 │ ▸ !  xz-utils    ring0 1       │ xz-utils 5.6.1 · ring0 · upstream           │
 │   !  example-a         5       │ ─────────────────────────────────────────── │
 │   !  example-b         7       │ 24 of 98 lines appear in no published       │

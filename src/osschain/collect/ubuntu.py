@@ -207,6 +207,155 @@ def load_sources(path: Path) -> dict[str, SourcePackage]:
 
 
 # --------------------------------------------------------------------------
+# Pockets - what the suite actually ships today
+# --------------------------------------------------------------------------
+
+#: Pockets overlaid onto the release pocket, which is frozen at release day and
+#: never changes afterwards. Everything published since - security fixes and
+#: stable-release updates - lands in these, so the release pocket alone describes
+#: a snapshot that is no longer installed anywhere.
+#:
+#: `-backports` is deliberately absent. apt pins it below the default priority,
+#: so a backported package is installed only when asked for by name; it is not
+#: what the suite ships.
+OVERLAY_POCKETS = ("updates", "security")
+
+
+def suite_pockets(suite: str) -> tuple[str, ...]:
+    """The release pocket followed by the pockets that overlay it."""
+    return (suite, *(f"{suite}-{pocket}" for pocket in OVERLAY_POCKETS))
+
+
+def _version_order(text: str, index: int) -> int:
+    """Character ordering for a Debian version fragment.
+
+    ``~`` sorts before everything including the end of the string, so
+    ``1.0~rc1`` precedes ``1.0``. Letters sort before all other characters.
+    """
+    if index >= len(text):
+        return 0
+    char = text[index]
+    if char == "~":
+        return -1
+    if char.isalpha():
+        return ord(char)
+    return ord(char) + 256
+
+
+def _compare_fragment(a: str, b: str) -> int:
+    """Compare one version fragment, alternating non-digit and digit runs."""
+    ia = ib = 0
+    while ia < len(a) or ib < len(b):
+        while (ia < len(a) and not a[ia].isdigit()) or (ib < len(b) and not b[ib].isdigit()):
+            order_a, order_b = _version_order(a, ia), _version_order(b, ib)
+            if order_a != order_b:
+                return order_a - order_b
+            ia += 1
+            ib += 1
+
+        while ia < len(a) and a[ia] == "0":
+            ia += 1
+        while ib < len(b) and b[ib] == "0":
+            ib += 1
+
+        # Equal-length digit runs compare lexically; a longer run is the larger
+        # number, which is why the length check below comes first.
+        first_diff = 0
+        while ia < len(a) and a[ia].isdigit() and ib < len(b) and b[ib].isdigit():
+            if first_diff == 0:
+                first_diff = int(a[ia]) - int(b[ib])
+            ia += 1
+            ib += 1
+        if ia < len(a) and a[ia].isdigit():
+            return 1
+        if ib < len(b) and b[ib].isdigit():
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Order two Debian version strings, as `dpkg --compare-versions` does.
+
+    Needed because the pockets disagree: 47 source packages in noble/main carry
+    different versions in `-updates` and `-security`, and the strings involved
+    have epochs (`2:24.2.0-0ubuntu2.1`) and tildes (`26.1-0ubuntu1~24.04.1`) that
+    a plain string comparison gets wrong in both directions.
+    """
+    if not a or not b:
+        # Not reachable from archive data - `Version` is mandatory - but leaving
+        # it undefined would make an empty string compare equal to "0".
+        return bool(a) - bool(b)
+
+    epoch_a, _, rest_a = a.partition(":") if ":" in a else ("0", "", a)
+    epoch_b, _, rest_b = b.partition(":") if ":" in b else ("0", "", b)
+    by_epoch = int(epoch_a or 0) - int(epoch_b or 0)
+    if by_epoch:
+        return by_epoch
+
+    upstream_a, _, revision_a = rest_a.rpartition("-")
+    upstream_b, _, revision_b = rest_b.rpartition("-")
+    # rpartition puts everything in the tail when there is no separator.
+    if not upstream_a:
+        upstream_a, revision_a = revision_a, ""
+    if not upstream_b:
+        upstream_b, revision_b = revision_b, ""
+
+    return _compare_fragment(upstream_a, upstream_b) or _compare_fragment(revision_a, revision_b)
+
+
+def _load_pockets(suite, component, kind, loader, arch, offline):
+    """Merge one index kind across a suite's pockets, highest version winning."""
+    merged: dict = {}
+    for pocket in suite_pockets(suite):
+        try:
+            index = fetch_index(pocket, component, kind, arch, offline=offline)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                continue  # a suite need not have every pocket
+            raise
+        except FileNotFoundError:
+            if offline:
+                continue  # caller asked for cache-only; a missing pocket is not fatal
+            raise
+        for name, package in loader(index).items():
+            held = merged.get(name)
+            if held is None or compare_versions(package.version, held.version) > 0:
+                merged[name] = package
+    return merged
+
+
+def load_suite_binaries(
+    suite: str, component: str, arch: str = "amd64", *, offline: bool = False
+) -> dict[str, BinaryPackage]:
+    """Binary packages as the suite ships them today. See `load_suite_sources`.
+
+    The link graph is read out of real .debs, so this matters for the same reason:
+    resolving `DT_NEEDED` from the release-day build describes what a machine
+    installed in April 2024 links against, not what it links against now.
+    """
+    return _load_pockets(suite, component, "Packages", load_binaries, arch, offline)
+
+
+def load_suite_sources(
+    suite: str, component: str, *, offline: bool = False
+) -> dict[str, SourcePackage]:
+    """Source packages as the suite ships them *today*, across all its pockets.
+
+    apt merges the release pocket with `-updates` and `-security` and installs the
+    highest version, so reading the release pocket alone examines bytes that are
+    no longer installed anywhere. Measured on noble/main: 865 source packages have
+    moved on, 480 of them to a different upstream version and therefore a
+    different orig tarball.
+
+    Overlay, never replace - `-updates` carries only what changed (1,087 of 2,390),
+    so using it alone would drop the rest of the suite.
+    """
+    return _load_pockets(suite, component, "Sources", load_sources, "amd64", offline)
+
+
+# --------------------------------------------------------------------------
 # .deb contents and the real link graph
 # --------------------------------------------------------------------------
 

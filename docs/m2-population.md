@@ -8,7 +8,9 @@ is what the run revealed about the criteria and about the data they depend on.
 
 ## Result
 
-**52 source packages.** The count is an output. No criterion was chosen to reach it.
+**52 source packages.** The count is an output. No criterion was chosen to reach
+it. Every figure below is from this run; the population was later widened to 75 by
+adding `Priority: standard` to Ring 1, which is recorded at the end of this page.
 
 | stage | count | |
 |---|---|---|
@@ -190,3 +192,68 @@ so M3 will re-fetch them for the 52 selected packages only.
   already fail to clone.
 - Split the bus-factor filter into three named preconditions.
 - Recompute the link graph per suite. The 2024 attack path is not the 2026 graph.
+
+## Revisions after the run
+
+### Ring 1 widened to `Priority: standard` - 52 to 75
+
+Ring 1 was originally `required` + `important` plus the toolchain and packaging
+chain. That definition undershot a default install by 99 source packages: noble
+marks a large part of what `debootstrap` actually lays down as `standard`, and a
+package that is on every machine by default is inside the trust boundary whether
+or not the archive calls it important. Adding the priority brought the candidate
+set to 241 and the population to 75.
+
+The direction of the correction is worth noting. The ring model is supposed to
+measure what a compromise reaches, and it was being limited by a metadata field
+that measures something else - the same defect already recorded above, where
+`openssh-server` is `Priority: optional`.
+
+### A suite is four pockets, not one index
+
+The pipeline read `dists/noble/main` - the *release* pocket, frozen at release day
+and never updated. Everything published since lands in `-updates` and `-security`,
+and apt merges all of them and installs the highest version. Reading the release
+pocket alone examines bytes that are no longer installed anywhere.
+
+Measured on noble/main, seventeen months after release:
+
+| | count |
+|---|---|
+| source packages, release pocket alone | 2,390 |
+| with `-updates` and `-security` overlaid | 2,612 |
+| version moved on since release | 865 |
+| ... to a different upstream version, so a different orig tarball | 480 |
+| ... to a Debian revision only, so the same orig tarball | 385 |
+
+The reference package is among them: the release pocket has
+`xz-utils 5.6.1+really5.4.5-1`, while what is installed is `-1ubuntu0.3`. **The
+pocket that collects incident response was the one not being read.**
+
+Overlay, never replace - `-updates` carries only what changed (1,087 of 2,390), so
+using it alone drops the rest of the suite. Order is not enough either: 47 source
+packages carry different versions in `-updates` and `-security`, with epochs
+(`2:24.2.0-0ubuntu2.1`) and tildes (`26.1-0ubuntu1~24.04.1`) that a string
+comparison gets wrong in both directions, so the merge compares versions the way
+dpkg does.
+
+### What that revealed about the population
+
+Applying the fix to the 75-package population changes almost nothing for T1b, and
+the reason is the useful part:
+
+| | count |
+|---|---|
+| unchanged since release | 45 |
+| Debian revision only - same orig tarball | **29** |
+| new upstream version - new orig tarball | 1 |
+
+Stable-release policy is to backport a fix as a patch rather than to move
+upstream, so for core system packages the change lands entirely in
+`.debian.tar.xz`. **29 of 75 monitored packages have been modified since release in
+a way T1b cannot see**, because T1b reads the orig tarball and the modification is
+not in it.
+
+That is the surface principle 4 points at - the distribution's own patches are
+exactly what put liblzma in the sshd closure - and it is currently unexamined. The
+pocket fix did not close the gap so much as locate it.

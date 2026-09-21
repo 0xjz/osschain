@@ -250,11 +250,11 @@ Ubuntu 24.04 `main` has 2,390 source packages; `universe` adds another 34,387. R
   DT_NEEDED analysis of sshd, systemd, dbus (Ring 0/1)
        │
        ▼
-[Bus Factor Filter: Maintainer Concentration (52 pkgs)]
+[Bus Factor Filter: Maintainer Concentration (75 pkgs)]
   Distinct authors <= 2 OR Top-1 commit share > 70%
        │
        ▼
-[High-Priority Watchlist: 52 Monitored Packages] (Includes xz-utils!)
+[High-Priority Watchlist: 75 Monitored Packages] (Includes xz-utils!)
 ```
 
 ### 1. Criticality: The Binary Link Graph (`DT_NEEDED`)
@@ -323,7 +323,7 @@ osschain refdata
 
 ```mermaid
 flowchart LR
-    A["1. osschain population --save\n(Derive 52 target pkgs)"] --> B["2. osschain sweep\n(Fast scan, detects new diffs)"]
+    A["1. osschain population --save\n(Derive 75 target pkgs)"] --> B["2. osschain sweep\n(Fast scan, detects new diffs)"]
     B --> C["3. osschain queue\n(Interactive TUI review)"]
     C --> D["4. osschain triage accept\n(Keyed by content hash)"]
 ```
@@ -344,7 +344,7 @@ osschain queue
 
 ```text
 ┌─ osschain · noble ─────────────┬─ m4/build-to-host.m4 ──────────────────────┐
-│ 52 pkgs · 19 open · 1 critical │ CRITICAL · archive_only_macro_novel_content │
+│ 75 pkgs · 19 open · 1 critical │ CRITICAL · archive_only_macro_novel_content │
 │ ▸ !  xz-utils    ring0 1       │ xz-utils 5.6.1 · ring0 · upstream           │
 │   !  example-a         5       │ ─────────────────────────────────────────── │
 │   !  example-b         7       │ 24 of 98 lines appear in no published       │
@@ -381,7 +381,7 @@ osschain divergence xz-utils --format markdown --output xz_report.md
 | **xz-utils 5.6.0** (Backdoored) | 510 | 708 | **1 signal** | `CRITICAL: m4/build-to-host.m4` (Identical payload) |
 | **xz-utils 5.4.5** (Clean control) | 488 | 686 | **0 signals** | Clean |
 
-### Population Benchmark (52 Monitored Ubuntu Packages)
+### Population Benchmark (measured 2026-08-09, when the population was 52)
 
 Running `osschain sweep` across all 52 high-risk packages in Ubuntu 24.04 noble:
 - **42 packages clean (0 findings)**.
