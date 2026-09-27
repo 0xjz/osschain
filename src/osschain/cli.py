@@ -16,7 +16,7 @@ from pathlib import Path
 from .analyze import divergence
 from .collect import corpus as corpus_collector
 from .collect.upstream import fetch_archive, mirror_repo
-from .paths import db_path
+from .paths import cache_dir, db_path
 from .report import watchlist
 from .store import db
 
@@ -79,11 +79,13 @@ def _resolve_targets(args: argparse.Namespace) -> tuple[Path, Path, str]:
     elif args.archive:
         archive = fetch_archive(args.archive, offline=args.offline)
     else:
-        sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
+        sources = ubuntu.load_suite_sources(
+            args.suite, args.component, offline=args.offline, dist=args.distro
+        )
         source = sources.get(args.package)
         if source is None:
             raise UsageError(f"{args.package} is not in {args.suite}/{args.component} Sources")
-        found = ubuntu.fetch_orig_tarball(source, offline=args.offline)
+        found = ubuntu.fetch_orig_tarball(source, offline=args.offline, dist=args.distro)
         if found is None:
             raise UsageError(f"{args.package} is a native package — it has no upstream tarball")
         archive = found
@@ -154,11 +156,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     else:
         from .collect import ubuntu
 
-        sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
+        sources = ubuntu.load_suite_sources(
+            args.suite, args.component, offline=args.offline, dist=args.distro
+        )
         source = sources.get(args.package)
         if source is None:
             raise UsageError(f"{args.package} is not in {args.suite}/{args.component} Sources")
-        found = ubuntu.fetch_orig_tarball(source, offline=args.offline)
+        found = ubuntu.fetch_orig_tarball(source, offline=args.offline, dist=args.distro)
         if found is None:
             raise UsageError(f"{args.package} is a native package — it has no upstream tarball")
         archive, ref = found, args.ref or source.upstream_version
@@ -205,7 +209,9 @@ def _sweep_targets(args, ubuntu, sources) -> list[tuple[str, str]]:
         binary_to_source: dict[str, str] = {}
         for component in ("main", "universe"):
             try:
-                pocketed = ubuntu.load_suite_binaries(args.suite, component, offline=args.offline)
+                pocketed = ubuntu.load_suite_binaries(
+                    args.suite, component, offline=args.offline, dist=args.distro
+                )
             except (FileNotFoundError, OSError):
                 continue
             for name, binary in pocketed.items():
@@ -213,14 +219,18 @@ def _sweep_targets(args, ubuntu, sources) -> list[tuple[str, str]]:
         ranked = popcon.top_source_packages(entries, binary_to_source, args.top)
         return [(name, "") for name in ranked if name in sources]
 
-    binaries = ubuntu.load_suite_binaries(args.suite, args.component, offline=args.offline)
+    binaries = ubuntu.load_suite_binaries(
+        args.suite, args.component, offline=args.offline, dist=args.distro
+    )
     from .analyze import population as pop
 
     cache: dict[str, ubuntu.DebContents] = {}
 
     def scan(pkg):
         if pkg.name not in cache:
-            cache[pkg.name] = ubuntu.read_deb_elf(ubuntu.fetch_deb(pkg, offline=args.offline))
+            cache[pkg.name] = ubuntu.read_deb_elf(
+                ubuntu.fetch_deb(pkg, offline=args.offline, dist=args.distro)
+            )
         return cache[pkg.name]
 
     ring0, _graph = pop.build_link_closure(pop.RING0_SEEDS, binaries, scan)
@@ -228,11 +238,104 @@ def _sweep_targets(args, ubuntu, sources) -> list[tuple[str, str]]:
     return sorted(rings.source_packages(binaries).items())
 
 
+def _cmd_sweep_rocky(args: argparse.Namespace) -> int:
+    """T1b and the patch basis over Rocky source RPMs.
+
+    A source RPM carries the pristine upstream tarball, so T1b attributes exactly
+    the bytes it would attribute in a Debian orig tarball - no porting needed. The
+    patch series is cheaper here than in the Debian family: RPM exposes it as plain
+    files instead of hiding it inside a second tarball.
+
+    What this deliberately is *not*: the reference case's own detection improved.
+    Debian and Fedora both shipped the poisoned xz 5.6.1 and agreed with each other,
+    because the tampering happened upstream of both. A second packaging family adds
+    corroboration against *distribution*-level tampering, which is a threat the
+    pipeline previously could not see at all, and adds corpus breadth. It does not
+    make the XZ pattern easier to catch.
+    """
+    from .collect import rocky
+
+    sources = rocky.source_packages(args.release, offline=args.offline)
+    names = (
+        sorted(sources)
+        if args.scope == "all"
+        else sorted(rocky.core_group_packages(args.release, offline=args.offline) & set(sources))
+    )
+    print(f"rocky {args.release}: {len(names)} source packages in scope '{args.scope}'\n")
+
+    corpus_version = divergence.default_corpus().version
+    suite = f"rocky{args.release}"
+    reports, new_total, skipped = [], 0, Counter()
+
+    for name in names:
+        pkg = sources[name]
+        stamp = f"{pkg.version}-{pkg.release}"
+        with db.connect() as conn:
+            if db.last_scan_state(conn, name, "corpus") == (stamp, corpus_version):
+                continue
+
+        path = rocky.fetch_package(pkg, offline=args.offline)
+        if path is None:
+            skipped["fetch failed"] += 1
+            continue
+        archive, patches, spec = rocky.read_srpm(path)
+        if archive is None:
+            skipped["no upstream archive in the source RPM"] += 1
+            continue
+
+        # `scan_archive` opens a file, and the tarball only exists inside the cpio.
+        extracted = cache_dir("rocky-tarball") / archive[0]
+        extracted.parent.mkdir(parents=True, exist_ok=True)
+        extracted.write_bytes(archive[1])
+
+        ordered = rocky.spec_patch_order(spec)
+        series = {n: patches[n] for n in ordered if n in patches} or patches
+
+        for report, digest in (
+            (divergence.scan_archive(extracted, package=name, ref=pkg.version), stamp),
+            (
+                divergence.scan_patch_series(
+                    series, package=name, ref=stamp, source=f"{name}.spec"
+                ),
+                stamp,
+            ),
+        ):
+            with db.connect() as conn:
+                previous = db.previous_finding_keys(conn, name)
+                db.record_divergence(
+                    conn, report, archive_sha256=digest, corpus_version=corpus_version
+                )
+                settled = db.settled_keys(conn, name)
+            open_findings = report.open_findings(settled)
+            fresh = [f for f in open_findings if f.key(name) not in previous]
+            new_total += len(fresh)
+            reports.append((report, settled))
+            if open_findings:
+                label = "" if report.basis == "corpus" else " (patch)"
+                mark = f"  {len(fresh)} new" if fresh else ""
+                print(f"  {name:24} {len(open_findings):3} open{label}{mark}")
+
+        if args.discard_archives:
+            extracted.unlink(missing_ok=True)
+
+    total_open = sum(len(r.open_findings(s)) for r, s in reports)
+    clean = sum(1 for r, s in reports if not r.open_findings(s))
+    print(f"\n{suite}: {len(reports)} reports, {clean} clean, {total_open} open, {new_total} new")
+    for reason, count in skipped.most_common():
+        print(f"  skipped {count}: {reason}")
+    return 1 if new_total else 0
+
+
 def _cmd_sweep(args: argparse.Namespace) -> int:
     """Run T1b across a scope and report what changed since last time."""
+    if args.distro == "rocky":
+        return _cmd_sweep_rocky(args)
+
     from .collect import ubuntu
 
-    sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
+    sources = ubuntu.load_suite_sources(
+        args.suite, args.component, offline=args.offline, dist=args.distro
+    )
     targets = _sweep_targets(args, ubuntu, sources)
     print(f"{args.suite}/{args.component}: {len(targets)} packages in scope '{args.scope}'\n")
 
@@ -251,7 +354,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
                 continue
 
         try:
-            archive = ubuntu.fetch_orig_tarball(src, offline=args.offline)
+            archive = ubuntu.fetch_orig_tarball(src, offline=args.offline, dist=args.distro)
         except (FileNotFoundError, OSError):
             skipped["fetch failed"] += 1
             continue
@@ -277,6 +380,12 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             print(f"  {name:24} {len(open_findings):3} open{mark}")
             for finding in fresh:
                 print(f"      NEW  {finding.severity:<8} {finding.path}")
+
+    if not args.skip_patches:
+        patched, new_total = _sweep_patch_basis(
+            args, ubuntu, sources, targets, corpus_version, reports, new_total
+        )
+        print(f"  patch basis: {patched} package(s) examined")
 
     total_open = sum(len(r.open_findings(s)) for r, s in reports)
     clean = sum(1 for r, s in reports if not r.open_findings(s))
@@ -307,6 +416,69 @@ def _orig_digest(src) -> str:
     return ""
 
 
+def _sweep_patch_basis(args, ubuntu, sources, targets, corpus_version, reports, new_total):
+    """Run the patch basis over the same targets, gated on its own digest.
+
+    Separate from the tarball loop because the two bases skip on different inputs:
+    a Debian-revision-only update moves this digest and not the orig one, and those
+    are precisely the 29 of 75 monitored packages a tarball sweep cannot see.
+    """
+    examined = 0
+    for name, _ring in targets:
+        src = sources.get(name)
+        if src is None:
+            continue
+        digest = _debian_digest(src)
+        if not digest:
+            continue  # native package: the whole tree is the distribution's
+
+        with db.connect() as conn:
+            if db.last_scan_state(conn, name, "patch") == (digest, corpus_version):
+                continue
+
+        try:
+            tarball = ubuntu.fetch_debian_tarball(src, offline=args.offline, dist=args.distro)
+        except (FileNotFoundError, OSError):
+            continue
+        if tarball is None:
+            continue
+
+        patches = ubuntu.read_debian_patches(tarball)
+        report = divergence.scan_patch_series(
+            patches, package=name, ref=src.version, source="debian/patches"
+        )
+        examined += 1
+        with db.connect() as conn:
+            previous = db.previous_finding_keys(conn, name)
+            db.record_divergence(conn, report, archive_sha256=digest, corpus_version=corpus_version)
+            settled = db.settled_keys(conn, name)
+
+        open_findings = report.open_findings(settled)
+        fresh = [f for f in open_findings if f.key(name) not in previous]
+        new_total += len(fresh)
+        reports.append((report, settled))
+        if open_findings:
+            mark = f"  {len(fresh)} new" if fresh else ""
+            print(f"  {name:24} {len(open_findings):3} open (patch){mark}")
+            for finding in fresh:
+                print(f"      NEW  {finding.severity:<8} {finding.path}")
+    return examined, new_total
+
+
+def _debian_digest(src) -> str:
+    """sha256 of the `.debian.tar.*` component, which gates the patch basis.
+
+    A different digest from `_orig_digest` on purpose. A Debian-revision-only
+    update leaves the orig tarball byte-identical - which is why the corpus basis
+    correctly skips it - and changes only this component. Gating the patch basis on
+    the orig digest would reproduce the blind spot it exists to close.
+    """
+    for filename, _size, digest in src.files:
+        if ".debian.tar" in filename:
+            return digest
+    return ""
+
+
 def _cmd_refdata(args: argparse.Namespace) -> int:
     print("building m4 reference corpus")
     hashes, lines = corpus_collector.build_corpus(offline=args.offline)
@@ -319,15 +491,21 @@ def _cmd_population(args: argparse.Namespace) -> int:
     from .analyze import population
     from .collect import ubuntu
 
-    binaries = ubuntu.load_suite_binaries(args.suite, args.component, offline=args.offline)
-    sources = ubuntu.load_suite_sources(args.suite, args.component, offline=args.offline)
+    binaries = ubuntu.load_suite_binaries(
+        args.suite, args.component, offline=args.offline, dist=args.distro
+    )
+    sources = ubuntu.load_suite_sources(
+        args.suite, args.component, offline=args.offline, dist=args.distro
+    )
     print(f"{args.suite}/{args.component}: {len(sources)} source, {len(binaries)} binary packages")
 
     cache: dict[str, ubuntu.DebContents] = {}
 
     def scan(pkg: ubuntu.BinaryPackage) -> ubuntu.DebContents:
         if pkg.name not in cache:
-            cache[pkg.name] = ubuntu.read_deb_elf(ubuntu.fetch_deb(pkg, offline=args.offline))
+            cache[pkg.name] = ubuntu.read_deb_elf(
+                ubuntu.fetch_deb(pkg, offline=args.offline, dist=args.distro)
+            )
         return cache[pkg.name]
 
     ring0, graph = population.build_link_closure(population.RING0_SEEDS, binaries, scan)
@@ -402,7 +580,7 @@ def _measure_candidates(args, verdicts, by_source, sources):
             continue
         src = sources[name]
         try:
-            tarball = ubuntu.fetch_debian_tarball(src, offline=args.offline)
+            tarball = ubuntu.fetch_debian_tarball(src, offline=args.offline, dist=args.distro)
             files = ubuntu.read_debian_metadata(tarball) if tarball else {}
         except Exception:
             files = {}
@@ -536,7 +714,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--repo", help="upstream git URL")
     d.add_argument("--repo-path", help="path to an existing local mirror")
     d.add_argument("--ref", help="git tag or commit (inferred from the archive version)")
-    d.add_argument("--suite", default="noble")
+    d.add_argument("--suite", default="")
+    d.add_argument(
+        "--distro",
+        choices=("ubuntu", "debian"),
+        default="ubuntu",
+        help="which Debian-family archive to read",
+    )
     d.add_argument("--component", default="main")
     d.add_argument("--archive", help="release archive URL")
     d.add_argument("--archive-path", help="path to an existing local archive")
@@ -556,7 +740,13 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--archive", help="release archive URL")
     sc.add_argument("--archive-path", help="path to an existing local archive")
     sc.add_argument("--ref", default="", help="version label for the report, if known")
-    sc.add_argument("--suite", default="noble")
+    sc.add_argument("--suite", default="")
+    sc.add_argument(
+        "--distro",
+        choices=("ubuntu", "debian"),
+        default="ubuntu",
+        help="which Debian-family archive to read",
+    )
     sc.add_argument("--component", default="main")
     sc.add_argument("--format", choices=_FORMATS, default="terminal")
     sc.add_argument("--output", help="write the report to this file instead of stdout")
@@ -564,7 +754,14 @@ def build_parser() -> argparse.ArgumentParser:
     sc.set_defaults(func=_cmd_scan)
 
     sw = sub.add_parser("sweep", help="run T1 across the stored population")
-    sw.add_argument("--suite", default="noble")
+    sw.add_argument("--suite", default="")
+    sw.add_argument(
+        "--distro",
+        choices=("ubuntu", "debian", "rocky"),
+        default="ubuntu",
+        help="which archive to read; rocky reads source RPMs instead of orig tarballs",
+    )
+    sw.add_argument("--release", default="9", help="with --distro rocky: which release")
     sw.add_argument("--component", default="main")
     sw.add_argument(
         "--scope",
@@ -583,6 +780,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="delete each tarball after scanning (main is ~10 GB, universe ~81 GB)",
     )
+    sw.add_argument(
+        "--skip-patches",
+        action="store_true",
+        help="do not examine debian/patches (the patch basis)",
+    )
     sw.add_argument("--format", choices=_FORMATS, default="html")
     sw.add_argument("--output", help="write a full report to this file")
     sw.set_defaults(func=_cmd_sweep)
@@ -591,7 +793,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=_cmd_refdata)
 
     p2 = sub.add_parser("population", help="M2: derive the monitored population")
-    p2.add_argument("--suite", default="noble")
+    p2.add_argument("--suite", default="")
+    p2.add_argument(
+        "--distro",
+        choices=("ubuntu", "debian"),
+        default="ubuntu",
+        help="which Debian-family archive to read",
+    )
     p2.add_argument("--component", default="main")
     p2.add_argument(
         "--save",
@@ -616,7 +824,13 @@ def build_parser() -> argparse.ArgumentParser:
     t.set_defaults(func=_cmd_triage)
 
     q = sub.add_parser("queue", help="interactive triage of the stored findings")
-    q.add_argument("--suite", default="noble")
+    q.add_argument("--suite", default="")
+    q.add_argument(
+        "--distro",
+        choices=("ubuntu", "debian"),
+        default="ubuntu",
+        help="which Debian-family archive to read",
+    )
     q.set_defaults(func=_cmd_queue)
 
     g = sub.add_parser("purge", help="delete stored runs older than N days (retention path)")
@@ -626,8 +840,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+#: The suite to read when the caller names a distribution but not a release. Both
+#: are the current stable: a population is a property of one suite at one moment,
+#: so there is no sensible distro-independent default.
+DEFAULT_SUITE = {"ubuntu": "noble", "debian": "trixie", "rocky": "rocky9"}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "suite", None) == "":
+        args.suite = DEFAULT_SUITE.get(args.distro, args.distro)
 
     try:
         return int(args.func(args))

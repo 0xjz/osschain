@@ -119,3 +119,43 @@ def test_a_missing_pocket_is_not_fatal_offline(tmp_path, monkeypatch) -> None:
 
     with pytest.raises(FileNotFoundError):
         ubuntu.load_suite_sources("noble", "main", offline=False)
+
+
+# --------------------------------------------------------------------------
+# More than one Debian-family archive
+# --------------------------------------------------------------------------
+
+
+def test_debian_publishes_xz_indexes_and_ubuntu_gz() -> None:
+    """Guessing the compression returns 404. Debian no longer ships Sources.gz."""
+    assert ubuntu.distro("ubuntu").index_suffix == "gz"
+    assert ubuntu.distro("debian").index_suffix == "xz"
+
+
+def test_debian_serves_security_from_a_different_archive_root() -> None:
+    """Not merely a different host - a different root, so the path differs too."""
+    debian = ubuntu.distro("debian")
+    assert debian.mirror_for("trixie") == "https://deb.debian.org/debian"
+    assert debian.mirror_for("trixie-security") == "https://security.debian.org/debian-security"
+
+    ubu = ubuntu.distro("ubuntu")
+    assert ubu.mirror_for("noble-security") == ubu.mirror_for("noble")
+
+
+def test_an_unknown_distribution_says_what_is_known() -> None:
+    with pytest.raises(ValueError, match="debian, ubuntu"):
+        ubuntu.distro("fedora")
+
+
+def test_index_cache_expires_so_a_stale_index_stops_naming_deleted_files(tmp_path) -> None:
+    """The failure mode reading `-updates` introduced.
+
+    The release pocket is frozen, so a cached index stayed valid forever. `-updates`
+    replaces packages and the archive deletes what they superseded, so an index
+    cached indefinitely starts pointing at files that are gone.
+    """
+    assert ubuntu.INDEX_MAX_AGE > 0
+    assert issubclass(ubuntu.PoolFileGone, FileNotFoundError), (
+        "the sweep catches FileNotFoundError to skip a package; a gone pool file "
+        "must take that path rather than crash the run"
+    )

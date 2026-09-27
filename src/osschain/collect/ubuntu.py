@@ -13,6 +13,7 @@ import gzip
 import lzma
 import subprocess
 import tarfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,19 +26,83 @@ MIRROR = "http://archive.ubuntu.com/ubuntu"
 HTTP_TIMEOUT = 300
 
 
+@dataclass(frozen=True)
+class Distro:
+    """One Debian-family archive.
+
+    The data model is shared - RFC822 stanzas, `Priority`, pool layout, orig plus
+    `.debian.tar` - so the population and T1b paths need no distro-specific code.
+    Three things differ and all three are fatal if assumed:
+
+    * **Index compression.** Debian publishes `Sources.xz` and no longer publishes
+      `Sources.gz`; Ubuntu publishes `.gz`. Guessing returns 404.
+    * **Where security lives.** Ubuntu serves `-security` from the same mirror as
+      everything else. Debian serves it from a different host *and* a different
+      archive root (`security.debian.org/debian-security`).
+    * **Pool host for files.** Follows from the above: a file named only by the
+      security index may not exist on the main mirror.
+    """
+
+    name: str
+    mirror: str
+    #: Where `<suite>-security` is published, when that is not `mirror`.
+    security_mirror: str = ""
+    index_suffix: str = "gz"
+    #: Suites whose release pocket is frozen and which therefore have overlays.
+    overlay_pockets: tuple[str, ...] = ("updates", "security")
+
+    def mirror_for(self, suite: str) -> str:
+        if suite.endswith("-security") and self.security_mirror:
+            return self.security_mirror
+        return self.mirror
+
+
+DISTROS = {
+    "ubuntu": Distro("ubuntu", "http://archive.ubuntu.com/ubuntu"),
+    "debian": Distro(
+        "debian",
+        "https://deb.debian.org/debian",
+        security_mirror="https://security.debian.org/debian-security",
+        index_suffix="xz",
+    ),
+}
+
+
+def distro(name: str) -> Distro:
+    if name not in DISTROS:
+        raise ValueError(f"unknown distribution {name!r}; known: {', '.join(sorted(DISTROS))}")
+    return DISTROS[name]
+
+
 # --------------------------------------------------------------------------
 # index acquisition
 # --------------------------------------------------------------------------
 
 
-def _fetch(url: str, dest: Path, *, offline: bool = False) -> Path:
+class PoolFileGone(FileNotFoundError):
+    """A file the index lists is no longer in the pool.
+
+    Introduced by reading the `-updates` pocket. The release pocket is frozen, so
+    a cached index stays valid forever and every file it names stays in the pool;
+    `-updates` replaces packages and the archive deletes what they superseded. A
+    stale cached index therefore points at files that have been removed, which is
+    a statement about the index rather than about the package, and has to be
+    distinguishable from a network failure.
+    """
+
+
+def _fetch(url: str, dest: Path, *, offline: bool = False, max_age: float | None = None) -> Path:
     if dest.exists():
-        return dest
+        fresh = max_age is None or (time.time() - dest.stat().st_mtime) < max_age
+        if fresh or offline:
+            return dest
     if offline:
         raise FileNotFoundError(f"not cached: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     with httpx.stream("GET", url, follow_redirects=True, timeout=HTTP_TIMEOUT) as r:
+        if r.status_code == 404:
+            raise PoolFileGone(url)
         r.raise_for_status()
         with tmp.open("wb") as fh:
             for chunk in r.iter_bytes(1 << 16):
@@ -46,16 +111,38 @@ def _fetch(url: str, dest: Path, *, offline: bool = False) -> Path:
     return dest
 
 
+#: How long a cached index stays usable. An index of a frozen release pocket never
+#: goes out of date, but `-updates` publishes continuously and the pool deletes
+#: what a new version supersedes, so an index cached indefinitely starts naming
+#: files that no longer exist. Six hours is well inside the archive's own
+#: publishing cadence and keeps a repeated sweep from re-fetching 3.5 MB per run.
+INDEX_MAX_AGE = 6 * 3600
+
+
 def fetch_index(
-    suite: str, component: str, kind: str, arch: str = "amd64", *, offline: bool = False
+    suite: str,
+    component: str,
+    kind: str,
+    arch: str = "amd64",
+    *,
+    offline: bool = False,
+    max_age: float | None = INDEX_MAX_AGE,
+    dist: Distro | str = "ubuntu",
 ) -> Path:
     """Fetch one archive index. ``kind`` is ``Sources`` or ``Packages``."""
+    dist = distro(dist) if isinstance(dist, str) else dist
+    ext = dist.index_suffix
     if kind == "Sources":
-        rel = f"dists/{suite}/{component}/source/Sources.gz"
+        rel = f"dists/{suite}/{component}/source/Sources.{ext}"
     else:
-        rel = f"dists/{suite}/{component}/binary-{arch}/Packages.gz"
-    name = f"{suite}_{component}_{kind}{'' if kind == 'Sources' else '_' + arch}.gz"
-    return _fetch(f"{MIRROR}/{rel}", cache_dir("ubuntu") / name, offline=offline)
+        rel = f"dists/{suite}/{component}/binary-{arch}/Packages.{ext}"
+    name = f"{dist.name}_{suite}_{component}_{kind}{'' if kind == 'Sources' else '_' + arch}.{ext}"
+    return _fetch(
+        f"{dist.mirror_for(suite)}/{rel}",
+        cache_dir(dist.name) / name,
+        offline=offline,
+        max_age=max_age,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -68,7 +155,12 @@ def parse_stanzas(path: Path) -> Iterator[dict[str, str]]:
 
     Continuation lines are joined with newlines; field names keep their case.
     """
-    opener = gzip.open if path.name.endswith(".gz") else open
+    if path.name.endswith(".gz"):
+        opener = gzip.open
+    elif path.name.endswith(".xz"):
+        opener = lzma.open  # Debian publishes Sources.xz and no longer ships .gz
+    else:
+        opener = open
     with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         stanza: dict[str, str] = {}
         key = ""
@@ -221,9 +313,10 @@ def load_sources(path: Path) -> dict[str, SourcePackage]:
 OVERLAY_POCKETS = ("updates", "security")
 
 
-def suite_pockets(suite: str) -> tuple[str, ...]:
+def suite_pockets(suite: str, dist: Distro | str = "ubuntu") -> tuple[str, ...]:
     """The release pocket followed by the pockets that overlay it."""
-    return (suite, *(f"{suite}-{pocket}" for pocket in OVERLAY_POCKETS))
+    dist = distro(dist) if isinstance(dist, str) else dist
+    return (suite, *(f"{suite}-{pocket}" for pocket in dist.overlay_pockets))
 
 
 def _version_order(text: str, index: int) -> int:
@@ -305,12 +398,13 @@ def compare_versions(a: str, b: str) -> int:
     return _compare_fragment(upstream_a, upstream_b) or _compare_fragment(revision_a, revision_b)
 
 
-def _load_pockets(suite, component, kind, loader, arch, offline):
+def _load_pockets(suite, component, kind, loader, arch, offline, dist="ubuntu"):
     """Merge one index kind across a suite's pockets, highest version winning."""
+    dist = distro(dist) if isinstance(dist, str) else dist
     merged: dict = {}
-    for pocket in suite_pockets(suite):
+    for pocket in suite_pockets(suite, dist):
         try:
-            index = fetch_index(pocket, component, kind, arch, offline=offline)
+            index = fetch_index(pocket, component, kind, arch, offline=offline, dist=dist)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 continue  # a suite need not have every pocket
@@ -327,7 +421,12 @@ def _load_pockets(suite, component, kind, loader, arch, offline):
 
 
 def load_suite_binaries(
-    suite: str, component: str, arch: str = "amd64", *, offline: bool = False
+    suite: str,
+    component: str,
+    arch: str = "amd64",
+    *,
+    offline: bool = False,
+    dist: Distro | str = "ubuntu",
 ) -> dict[str, BinaryPackage]:
     """Binary packages as the suite ships them today. See `load_suite_sources`.
 
@@ -335,11 +434,11 @@ def load_suite_binaries(
     resolving `DT_NEEDED` from the release-day build describes what a machine
     installed in April 2024 links against, not what it links against now.
     """
-    return _load_pockets(suite, component, "Packages", load_binaries, arch, offline)
+    return _load_pockets(suite, component, "Packages", load_binaries, arch, offline, dist)
 
 
 def load_suite_sources(
-    suite: str, component: str, *, offline: bool = False
+    suite: str, component: str, *, offline: bool = False, dist: Distro | str = "ubuntu"
 ) -> dict[str, SourcePackage]:
     """Source packages as the suite ships them *today*, across all its pockets.
 
@@ -352,7 +451,7 @@ def load_suite_sources(
     Overlay, never replace - `-updates` carries only what changed (1,087 of 2,390),
     so using it alone would drop the rest of the suite.
     """
-    return _load_pockets(suite, component, "Sources", load_sources, "amd64", offline)
+    return _load_pockets(suite, component, "Sources", load_sources, "amd64", offline, dist)
 
 
 # --------------------------------------------------------------------------
@@ -360,7 +459,9 @@ def load_suite_sources(
 # --------------------------------------------------------------------------
 
 
-def fetch_debian_tarball(src: SourcePackage, *, offline: bool = False) -> Path | None:
+def fetch_debian_tarball(
+    src: SourcePackage, *, offline: bool = False, dist: Distro | str = "ubuntu"
+) -> Path | None:
     """Fetch the ``.debian.tar.*`` component of a source package.
 
     Small (tens of KB) and worth having: it carries ``debian/upstream/metadata``
@@ -368,24 +469,73 @@ def fetch_debian_tarball(src: SourcePackage, *, offline: bool = False) -> Path |
     upstream actually lives. The archive's own ``Homepage`` field is a project
     web page far more often than a repository.
     """
+    dist = distro(dist) if isinstance(dist, str) else dist
     for name, _size, _digest in src.files:
         if ".debian.tar" in name:
             return _fetch(
-                f"{MIRROR}/{src.directory}/{name}", cache_dir("debian-tar") / name, offline=offline
+                f"{dist.mirror}/{src.directory}/{name}",
+                cache_dir("debian-tar") / name,
+                offline=offline,
             )
     return None
 
 
-def fetch_orig_tarball(src: SourcePackage, *, offline: bool = False) -> Path | None:
+def fetch_orig_tarball(
+    src: SourcePackage, *, offline: bool = False, dist: Distro | str = "ubuntu"
+) -> Path | None:
     """Fetch the upstream ``.orig.tar.*`` component of a source package.
 
     Returns None for native packages, which have no upstream tarball at all —
     17.5% of the Ring 0/1 candidates measured in M2.
     """
+    dist = distro(dist) if isinstance(dist, str) else dist
     name = src.orig_tarball
     if name is None:
         return None
-    return _fetch(f"{MIRROR}/{src.directory}/{name}", cache_dir("tarball") / name, offline=offline)
+    return _fetch(
+        f"{dist.mirror}/{src.directory}/{name}", cache_dir("tarball") / name, offline=offline
+    )
+
+
+def read_debian_patches(tarball: Path) -> dict[str, bytes]:
+    """The patch series a `.debian.tar.*` applies, keyed by name under `patches/`.
+
+    `debian/patches/series` lists what is applied and in what order; anything in
+    the directory but absent from the series is carried but not applied, so the
+    order is read and unlisted files are skipped. A `series` that cannot be found
+    means the format is not 3.0 (quilt) and every patch file is taken instead.
+
+    Cheap: tens of KB, and `fetch_debian_tarball` already retrieves this component
+    for DEP-12 metadata, so the patch surface costs one extra read of a file
+    already in the cache.
+    """
+    raw: dict[str, bytes] = {}
+    series: list[str] = []
+    try:
+        with tarfile.open(tarball, "r:*") as tf:
+            for member in tf:
+                if not member.isfile() or "debian/patches/" not in member.name:
+                    continue
+                name = member.name.split("debian/patches/", 1)[1]
+                handle = tf.extractfile(member)
+                if handle is None:
+                    continue
+                body = handle.read()
+                if name == "series":
+                    series = [
+                        line.split()[0]
+                        for line in body.decode("utf-8", "replace").splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")
+                    ]
+                else:
+                    raw[name] = body
+    except (tarfile.TarError, OSError, EOFError):
+        return {}
+
+    if not series:
+        return raw
+    ordered = {name: raw[name] for name in series if name in raw}
+    return ordered or raw
 
 
 def read_debian_metadata(tarball: Path) -> dict[str, str]:
@@ -409,9 +559,10 @@ def read_debian_metadata(tarball: Path) -> dict[str, str]:
     return out
 
 
-def fetch_deb(pkg: BinaryPackage, *, offline: bool = False) -> Path:
+def fetch_deb(pkg: BinaryPackage, *, offline: bool = False, dist: Distro | str = "ubuntu") -> Path:
     dest = cache_dir("deb") / pkg.filename.rsplit("/", 1)[-1]
-    return _fetch(f"{MIRROR}/{pkg.filename}", dest, offline=offline)
+    dist = distro(dist) if isinstance(dist, str) else dist
+    return _fetch(f"{dist.mirror}/{pkg.filename}", dest, offline=offline)
 
 
 @dataclass
@@ -478,6 +629,28 @@ def read_deb_aclocal(deb: Path) -> dict[str, bytes]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def read_elf_tree(root: Path, contents: DebContents) -> DebContents:
+    """Read DT_NEEDED / DT_SONAME from every ELF object under an extracted tree.
+
+    Shared with the RPM collector: the ring model is computed from what binaries
+    actually link, and that is a property of ELF, not of the packaging format. The
+    link closure therefore ports across families with no new logic.
+    """
+    for member in sorted(root.rglob("*")):
+        if not member.is_file() or member.is_symlink():
+            continue
+        with member.open("rb") as fh:
+            if fh.read(4) != _ELF_MAGIC:
+                continue
+        rel = str(member.relative_to(root))
+        needed, soname = _read_dynamic(member)
+        if needed:
+            contents.needed[rel] = needed
+        if soname:
+            contents.sonames[rel] = soname
+    return contents
+
+
 def read_deb_elf(deb: Path, workdir: Path | None = None) -> DebContents:
     """Extract a .deb and read DT_NEEDED / DT_SONAME from every ELF object.
 
@@ -500,18 +673,7 @@ def read_deb_elf(deb: Path, workdir: Path | None = None) -> DebContents:
         root = tmp / "root"
         root.mkdir(exist_ok=True)
         _extract(data, root)
-        for member in sorted(root.rglob("*")):
-            if not member.is_file() or member.is_symlink():
-                continue
-            with member.open("rb") as fh:
-                if fh.read(4) != _ELF_MAGIC:
-                    continue
-            rel = str(member.relative_to(root))
-            needed, soname = _read_dynamic(member)
-            if needed:
-                contents.needed[rel] = needed
-            if soname:
-                contents.sonames[rel] = soname
+        read_elf_tree(root, contents)
         return contents
     finally:
         if workdir is None:

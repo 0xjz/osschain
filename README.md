@@ -2,17 +2,75 @@
 
 Open source software supply chain threat intelligence pipeline.
 
-Internal research prototype. It produces a **watchlist for human triage**, not
-verdicts. See [`docs/overview.md`](docs/overview.md) for the threat models and the
-ethical constraints that bound what this tool is allowed to do.
+Given a release tarball and the upstream git tag it claims to correspond to, it
+finds content that reaches the build but exists in no published upstream version -
+the asymmetry the XZ backdoor relied on, where the payload shipped in the tarball
+and never appeared in git.
+
+It produces a **watchlist for human triage, not verdicts**. Every finding describes
+an artifact, and the ranking exists so a person reads the right file first. See
+[`docs/overview.md`](docs/overview.md) for the threat models and the ethical
+constraints that bound what this tool is allowed to do.
+
+It reproduces the detection of the XZ backdoor (CVE-2024-3094) with one shared
+autotools corpus and no per-package tuning.
+
+## The M1 result
+
+Against the real artifacts, with one autotools corpus and no per-package tuning:
+
+| Release | Signals | Finding |
+|---|---|---|
+| xz 5.6.1 | 1 | `m4/build-to-host.m4` - 24 novel lines, quoted in the report |
+| xz 5.6.0 | 1 | `m4/build-to-host.m4` - same |
+| xz 5.4.5 (clean control) | 0 | - |
+
+Across 11 unrelated control packages run end to end, total signals are 144 -
+down from 4,580 before vendored-dependency provenance was added.
+
+`docs/m1-backtest.md` records how those numbers came down, and which of the
+approaches that look reasonable on paper do not survive contact with real
+tarballs.
+
+## What T1 checks
+
+Given a git tag and the release archive published for it, T1 reports:
+
+| Finding | Meaning |
+|---|---|
+| `archive_only_macro_novel_content` | an m4 macro in the archive but not git, containing lines with no published precedent |
+| `archive_only_macro_unknown_name` | an m4 macro no known provider publishes under that name |
+| `archive_only_binary` / `archive_only_executable` | binary or executable content absent from git |
+| `archive_only_unexplained` | archive-only file matching no release-artifact rule |
+| `content_mismatch` | present in both, content differs |
+| `patch_modifies_build_input` | the *distribution's* patch series changes a build input |
+| `patch_adds_executing_lines` | such a patch adds content that can run at build time |
+
+Archive-only files are accounted for - and dropped below the review threshold -
+when they are mechanically generated release artifacts, or when their content
+matches something a vendored dependency actually publishes. The latter is what
+makes projects that bootstrap gnulib tractable at all; see `docs/m1-backtest.md`.
+
+Severity tracks **build reachability** - how close the file sits to something
+that executes - because T1 is a payload-delivery detector. See
+`src/osschain/analyze/reachability.py`.
 
 ## Status
+
+A research prototype, and an intelligence-gathering aid rather than an accusation
+engine. Coverage limits are stated rather than smoothed over: see
+[`docs/ecosystem-coverage.md`](docs/ecosystem-coverage.md) for how much of a
+distribution can be verified against upstream at all.
 
 **M1 (XZ back-test) passes** - T1 integrity checking.
 **M2 (population selection) complete** - 75 monitored source packages from Ubuntu
 noble/main, derived from the archive's own DT_NEEDED link graph.
 **M3 in progress** - T1b (corpus-only attribution) done; see
 [`docs/m3-t1b.md`](docs/m3-t1b.md) for the derivation and the remaining queue.
+
+Reads Ubuntu, Debian and Rocky Linux. A suite is read as all of its pockets, not
+just the frozen release index, and the distribution's own patch series is examined
+separately from upstream's tarball.
 
 ## Setup
 
@@ -92,6 +150,10 @@ does that on its own schedule. The only thing it writes is a triage decision.
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
+Package names above are placeholders. Findings this tool produces are **unresolved
+signals awaiting human review, not allegations against any project**, so real scan
+output is not published here - only the methodology and aggregate counts are.
+
 ## Triage
 
 The watchlist is a queue. Without recorded triage state every run re-presents the
@@ -118,44 +180,6 @@ osschain purge --days 90       # delete stored runs past the retention window
 reading `DT_NEEDED` out of shipped .debs with `readelf` (never `ldd`, which would
 invoke the loader on a package under suspicion), and reports how much of the
 resulting candidate set T1 can actually compare against upstream.
-
-## What T1 checks
-
-Given a git tag and the release archive published for it, T1 reports:
-
-| Finding | Meaning |
-|---|---|
-| `archive_only_macro_novel_content` | an m4 macro in the archive but not git, containing lines with no published precedent |
-| `archive_only_macro_unknown_name` | an m4 macro no known provider publishes under that name |
-| `archive_only_binary` / `archive_only_executable` | binary or executable content absent from git |
-| `archive_only_unexplained` | archive-only file matching no release-artifact rule |
-| `content_mismatch` | present in both, content differs |
-
-Archive-only files are accounted for - and dropped below the review threshold -
-when they are mechanically generated release artifacts, or when their content
-matches something a vendored dependency actually publishes. The latter is what
-makes projects that bootstrap gnulib tractable at all; see `docs/m1-backtest.md`.
-
-Severity tracks **build reachability** - how close the file sits to something
-that executes - because T1 is a payload-delivery detector. See
-`src/osschain/analyze/reachability.py`.
-
-## The M1 result
-
-Against the real artifacts, with one autotools corpus and no per-package tuning:
-
-| Release | Signals | Finding |
-|---|---|---|
-| xz 5.6.1 | 1 | `m4/build-to-host.m4` - 24 novel lines, quoted in the report |
-| xz 5.6.0 | 1 | `m4/build-to-host.m4` - same |
-| xz 5.4.5 (clean control) | 0 | - |
-
-Across 11 unrelated control packages run end to end, total signals are 144 -
-down from 4,580 before vendored-dependency provenance was added.
-
-`docs/m1-backtest.md` records how those numbers came down, and which of the
-approaches that look reasonable on paper do not survive contact with real
-tarballs.
 
 ## The M2 result
 

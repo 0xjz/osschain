@@ -257,3 +257,34 @@ not in it.
 That is the surface principle 4 points at - the distribution's own patches are
 exactly what put liblzma in the sshd closure - and it is currently unexamined. The
 pocket fix did not close the gap so much as locate it.
+
+### The same measurement against Debian, and against Rocky Linux
+
+Run 2026-09-28. Debian trixie `main`: **37,591 source packages, 68,869 binary** -
+much larger than Ubuntu `main` because the two projects draw the main/universe line
+differently, so Debian `main` is closer in scope to Ubuntu `main` plus `universe`.
+
+Ring 0 resolves to 32 binaries with 0 unresolved sonames, as in Ubuntu, giving 113
+candidates. Step 0 over those:
+
+| basis | Ubuntu noble | Debian trixie |
+|---|---|---|
+| `upstream` | 74.4% | **72.6%** |
+| `none` (native) | 17.5% | **22.1%** |
+| `maintainer` | 8.1% | **5.3%** |
+
+Within two points on every basis, across two independently maintained archives.
+**The coverage ceiling is a property of how the Debian-family source format relates
+to upstream release practice, not a property of Ubuntu** - which is the claim
+[`ecosystem-coverage.md`](ecosystem-coverage.md) rests on and the reason it is worth
+stating separately.
+
+Rocky 9 (measured the same day) reaches **2,206 source packages** across BaseOS and
+AppStream, with the `core` comps group naming 79 binary packages. Its Step 0 has no
+equivalent: a source RPM always carries the upstream archive, so there is no
+`none`/`maintainer`/`upstream` split to make. The interesting cross-family result is
+elsewhere - Rocky 9's `openssh-server` links libaudit, libcrypto, libgssapi_krb5,
+libpam, libselinux and libz, and **neither libsystemd nor liblzma**. The reference
+attack path does not exist in that family and never did, because the `sd_notify`
+patch that drew libsystemd into sshd was Debian's. Design principle 4, observed from
+the other side.

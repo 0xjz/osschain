@@ -123,7 +123,12 @@ _BUILD_DIR = re.compile(r"(^|/)(build-aux|build-scripts|autoconf|auxdir)(/|$)")
 
 _MAN_PAGE = re.compile(r"\.[1-9](\.in)?$")
 _DOC_DIR = re.compile(r"(^|/)(doc|docs|man|html|manual)(/|$)")
-_TEST_DIR = re.compile(r"(^|/)(test|tests|testdata|fixtures|t)(/|$)")
+#: `testsuite` and `check` were missing, and the omission was not cosmetic: rsync
+#: carries its entire test corpus under `testsuite/`, so every one of those shell
+#: scripts classified as SOURCE and 15 of them became review findings in a single
+#: package. A test corpus is test data wherever the project chose to put it.
+_TEST_DIR = re.compile(r"(^|/)(test|tests|testsuite|testdata|fixtures|check|t)(/|$)")
+_TEST_SUFFIXES = (".test", ".at", ".exp")
 _TRANSLATION_DIR = re.compile(r"(^|/)(po|po4a|intl|locale)(/|$)")
 
 
@@ -145,7 +150,7 @@ def reachability(path: str) -> Reach:
     if lower.endswith(_DOC_SUFFIXES) or name.split(".")[0] in _DOC_NAMES:
         return Reach.DOCUMENTATION
 
-    if _TEST_DIR.search(lower):
+    if _TEST_DIR.search(lower) or lower.endswith(_TEST_SUFFIXES):
         return Reach.TESTDATA
     if lower.endswith(_SOURCE_SUFFIXES):
         return Reach.SOURCE

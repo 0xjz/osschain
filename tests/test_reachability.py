@@ -32,3 +32,24 @@ def test_build_input_under_doc_is_still_a_build_input():
     """Location must not be able to launder a build input into documentation."""
     assert reachability("doc/generate.sh") is Reach.BUILD
     assert reachability("doc/Makefile.am") is Reach.BUILD
+
+
+def test_a_test_corpus_is_test_data_wherever_the_project_put_it() -> None:
+    """`testsuite/` and `check/` were missing from the directory pattern.
+
+    rsync keeps its whole test corpus under `testsuite/`, so those shell scripts
+    classified as SOURCE and 15 of them became review findings in one package.
+    """
+    assert reachability("testsuite/clean-fname-underflow.test") is Reach.TESTDATA
+    assert reachability("t/basic.t") is Reach.TESTDATA
+    assert reachability("tests/testsuite.at") is Reach.TESTDATA
+
+
+def test_an_executable_under_a_test_directory_is_still_a_build_input() -> None:
+    """Unchanged by the above, and deliberately so - see the module docstring.
+
+    A build input is a build input wherever it sits. Demoting `.sh` because of its
+    directory would grow a whitelist in the direction an attacker wants.
+    """
+    assert reachability("tests/configure.sh") is Reach.BUILD
+    assert reachability("testsuite/Makefile.am") is Reach.BUILD

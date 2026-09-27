@@ -17,6 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from ..collect.upstream import FileEntry, archive_members, archive_tree, git_tree
+from .patches import analyze_patch_series
 from .provenance import (
     M4Corpus,
     Verdict,
@@ -57,6 +58,8 @@ class Kind(StrEnum):
     ARCHIVE_ONLY_MACRO_VERIFIED = "archive_only_macro_verified"
     CONTENT_MISMATCH = "content_mismatch"
     GIT_ONLY = "git_only"
+    PATCH_MODIFIES_BUILD_INPUT = "patch_modifies_build_input"
+    PATCH_ADDS_EXECUTING_LINES = "patch_adds_executing_lines"
 
 
 @dataclass
@@ -100,9 +103,11 @@ class DivergenceReport:
     git_file_count: int
     archive_file_count: int
     findings: list[Finding]
-    #: "git" for T1a (tarball diffed against a tag) or "corpus" for T1b
-    #: (attribution with no git tree). They answer different questions and their
-    #: findings must not be read as the same evidence.
+    #: "git" for T1a (tarball diffed against a tag), "corpus" for T1b
+    #: (attribution with no git tree), or "patch" for the distribution's own patch
+    #: series. They answer different questions and their findings must not be read
+    #: as the same evidence - in particular "patch" is a prioritiser, not a
+    #: detector, and its producer is the distribution rather than upstream.
     basis: str = "git"
 
     @property
@@ -564,4 +569,77 @@ def scan_archive(
         archive_file_count=len(arc),
         findings=findings,
         basis="corpus",
+    )
+
+
+def scan_patch_series(
+    patches: dict[str, bytes],
+    *,
+    package: str,
+    ref: str = "",
+    source: str = "debian/patches",
+) -> DivergenceReport:
+    """Inventory what the distribution's own patch series changes.
+
+    The third basis. T1a and T1b both read the upstream artifact, so neither sees
+    this: 29 of the 75 monitored packages were updated after release by Debian
+    revision only, leaving the orig tarball digest - and therefore the sweep -
+    untouched.
+
+    Severity is capped at HIGH and reached only when added lines can execute.
+    Patching a build input is normal distribution practice and is reported as
+    LOW so the surface is visible; what ranks a patch for a human is whether it
+    introduces a construct that runs something at build time.
+    """
+    findings: list[Finding] = []
+    for result in analyze_patch_series(patches):
+        if result.executes:
+            kind = Kind.PATCH_ADDS_EXECUTING_LINES
+            severity = Severity.HIGH if result.reaches_build else Severity.MEDIUM
+            detail = (
+                f"patch adds {result.added_lines} line(s) to a "
+                f"{'build input' if result.reaches_build else 'source file'} containing "
+                f"{', '.join(result.executes)}; this says the added content can run "
+                f"something at build time, not that it does anything untoward"
+            )
+        else:
+            kind = Kind.PATCH_MODIFIES_BUILD_INPUT
+            severity = Severity.LOW
+            detail = (
+                f"patch modifies a build input, adding {result.added_lines} and "
+                f"removing {result.removed_lines} line(s). Routine distribution "
+                f"practice; reported because no tarball check sees it"
+            )
+        evidence: dict[str, str | int | bool] = {
+            "patch": result.patch,
+            "source": source,
+            "added_lines": result.added_lines,
+            "removed_lines": result.removed_lines,
+            "reach": result.reach.name.lower(),
+            # Not a severity input. A patch accountable to an upstream commit or a
+            # bug is easier for a reviewer to resolve; absence is common and says
+            # nothing adverse about whoever wrote it.
+            "dep3_fields": ", ".join(result.declared) or "none",
+        }
+        if result.executes:
+            evidence["execution_constructs"] = ", ".join(result.executes)
+        findings.append(
+            Finding(
+                kind=kind,
+                severity=severity,
+                path=f"{result.patch} -> {result.path}",
+                detail=detail,
+                evidence=evidence,
+                excerpt=list(result.excerpt),
+            )
+        )
+
+    return DivergenceReport(
+        package=package,
+        ref=ref or "(patch series)",
+        archive=source,
+        git_file_count=0,
+        archive_file_count=len(patches),
+        findings=findings,
+        basis="patch",
     )
