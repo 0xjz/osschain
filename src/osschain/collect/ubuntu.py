@@ -9,6 +9,7 @@ a different question from what upstream declares — see core design principle 3
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import lzma
 import subprocess
@@ -199,6 +200,9 @@ class BinaryPackage:
     filename: str
     size: int
     sha256: str
+    #: Archive root `filename` is relative to. Set from the pocket the stanza came
+    #: from; empty means the distribution's main mirror.
+    mirror: str = ""
 
 
 @dataclass(frozen=True)
@@ -213,6 +217,8 @@ class SourcePackage:
     vcs_browser: str = ""
     homepage: str = ""
     binaries: tuple[str, ...] = ()
+    #: Archive root `directory` is relative to; see `BinaryPackage.mirror`.
+    mirror: str = ""
 
     @property
     def upstream_version(self) -> str:
@@ -409,11 +415,21 @@ def _load_pockets(suite, component, kind, loader, arch, offline, dist="ubuntu"):
             if exc.response.status_code == 404:
                 continue  # a suite need not have every pocket
             raise
+        except PoolFileGone:
+            # `_fetch` turns a 404 into this, so the HTTPStatusError branch above
+            # never sees one. sid publishes no -updates or -security at all.
+            continue
         except FileNotFoundError:
             if offline:
                 continue  # caller asked for cache-only; a missing pocket is not fatal
             raise
+        # Debian's -security pool lives on another host, so a file is fetchable
+        # only from the archive whose index named it. Record that here, where the
+        # pocket is still known.
+        root = dist.mirror_for(pocket)
         for name, package in loader(index).items():
+            if root != dist.mirror:
+                package = dataclasses.replace(package, mirror=root)
             held = merged.get(name)
             if held is None or compare_versions(package.version, held.version) > 0:
                 merged[name] = package
@@ -473,7 +489,7 @@ def fetch_debian_tarball(
     for name, _size, _digest in src.files:
         if ".debian.tar" in name:
             return _fetch(
-                f"{dist.mirror}/{src.directory}/{name}",
+                f"{src.mirror or dist.mirror}/{src.directory}/{name}",
                 cache_dir("debian-tar") / name,
                 offline=offline,
             )
@@ -493,7 +509,9 @@ def fetch_orig_tarball(
     if name is None:
         return None
     return _fetch(
-        f"{dist.mirror}/{src.directory}/{name}", cache_dir("tarball") / name, offline=offline
+        f"{src.mirror or dist.mirror}/{src.directory}/{name}",
+        cache_dir("tarball") / name,
+        offline=offline,
     )
 
 
@@ -562,7 +580,7 @@ def read_debian_metadata(tarball: Path) -> dict[str, str]:
 def fetch_deb(pkg: BinaryPackage, *, offline: bool = False, dist: Distro | str = "ubuntu") -> Path:
     dest = cache_dir("deb") / pkg.filename.rsplit("/", 1)[-1]
     dist = distro(dist) if isinstance(dist, str) else dist
-    return _fetch(f"{dist.mirror}/{pkg.filename}", dest, offline=offline)
+    return _fetch(f"{pkg.mirror or dist.mirror}/{pkg.filename}", dest, offline=offline)
 
 
 @dataclass

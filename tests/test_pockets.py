@@ -159,3 +159,58 @@ def test_index_cache_expires_so_a_stale_index_stops_naming_deleted_files(tmp_pat
         "the sweep catches FileNotFoundError to skip a package; a gone pool file "
         "must take that path rather than crash the run"
     )
+
+
+def test_debian_security_files_are_fetched_from_the_security_archive(tmp_path, monkeypatch) -> None:
+    """Debian's -security pool is another host and archive root.
+
+    A file named only by the security index (`pool/updates/...`) does not exist
+    on deb.debian.org; asking for it there was a 404 that stopped the first
+    trixie sweep at dbus.
+    """
+    indexes = {
+        "trixie": [
+            {"Package": "dbus", "Version": "1.16.2-2", "Filename": "pool/main/d/dbus/a.deb"},
+            {"Package": "zlib1g", "Version": "1:1.3-1", "Filename": "pool/main/z/zlib/z.deb"},
+        ],
+        "trixie-updates": [],
+        "trixie-security": [
+            {
+                "Package": "dbus",
+                "Version": "1.16.6-0+deb13u1",
+                "Filename": "pool/updates/main/d/dbus/b.deb",
+            }
+        ],
+    }
+    written = {}
+    for pocket, stanzas in indexes.items():
+        path = tmp_path / f"{pocket}.gz"
+        write_index(path, stanzas)
+        written[pocket] = path
+    monkeypatch.setattr(ubuntu, "fetch_index", lambda s, *a, **k: written[s])
+    monkeypatch.setattr(ubuntu, "cache_dir", lambda kind: tmp_path)
+    urls: list[str] = []
+    monkeypatch.setattr(ubuntu, "_fetch", lambda url, dest, **k: urls.append(url) or dest)
+
+    merged = ubuntu.load_suite_binaries("trixie", "main", dist="debian")
+    ubuntu.fetch_deb(merged["dbus"], dist="debian")
+    ubuntu.fetch_deb(merged["zlib1g"], dist="debian")
+
+    assert urls == [
+        "https://security.debian.org/debian-security/pool/updates/main/d/dbus/b.deb",
+        "https://deb.debian.org/debian/pool/main/z/zlib/z.deb",
+    ]
+
+
+def test_a_pocket_the_archive_does_not_publish_is_skipped(tmp_path, monkeypatch) -> None:
+    """sid has no -updates or -security; `_fetch` reports their 404 as PoolFileGone."""
+    path = tmp_path / "sid.gz"
+    write_index(path, [{"Package": "p", "Version": "1.0-1"}])
+
+    def fetch(suite, *a, **k):
+        if suite != "sid":
+            raise ubuntu.PoolFileGone(f"https://deb.debian.org/debian/dists/{suite}/x")
+        return path
+
+    monkeypatch.setattr(ubuntu, "fetch_index", fetch)
+    assert ubuntu.load_suite_sources("sid", "main", dist="debian")["p"].version == "1.0-1"
