@@ -83,6 +83,63 @@ CREATE TABLE IF NOT EXISTS finding_triage (
     recorded_at TEXT NOT NULL
 );
 
+-- Model C. The last `.debian.tar.*` each package was seen with, per suite, so a
+-- daily run knows what to compare a new revision against. A baseline, not a
+-- product: never purged, or every package would re-baseline and go blind for a
+-- revision.
+CREATE TABLE IF NOT EXISTS patch_state (
+    suite          TEXT NOT NULL,
+    package        TEXT NOT NULL,
+    version        TEXT NOT NULL,
+    debian_tar     TEXT NOT NULL,
+    debian_sha256  TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL,
+    PRIMARY KEY (suite, package)
+);
+
+-- One measured revision pair. Sizes and file paths only: no patch text, no
+-- changelog text, no names.
+CREATE TABLE IF NOT EXISTS patch_delta (
+    id               INTEGER PRIMARY KEY,
+    recorded_at      TEXT NOT NULL,
+    suite            TEXT NOT NULL,
+    package          TEXT NOT NULL,
+    prev_version     TEXT NOT NULL,
+    cur_version      TEXT NOT NULL,
+    prev_tar         TEXT NOT NULL,
+    cur_tar          TEXT NOT NULL,
+    prev_sha256      TEXT NOT NULL,
+    cur_sha256       TEXT NOT NULL,
+    revision_only    INTEGER NOT NULL,
+    new_code_lines   INTEGER NOT NULL,
+    new_code_files   TEXT NOT NULL DEFAULT '[]',
+    top_paths        TEXT NOT NULL DEFAULT '[]',
+    cumulative_lines INTEGER NOT NULL DEFAULT 0,
+    triggers         TEXT NOT NULL DEFAULT '[]',
+    reported_at      TEXT NOT NULL DEFAULT '',
+    UNIQUE (suite, package, prev_sha256, cur_sha256)
+);
+
+-- An audit annotation on one revision pair, keyed by the two digests so the same
+-- bytes are never audited twice. An annotation can only add a reason to look; no
+-- code path reads it to remove a candidate. `status` is 'audited', 'over_budget'
+-- (too large to audit, a human reads it) or 'failed'.
+CREATE TABLE IF NOT EXISTS patch_audit (
+    prev_sha256     TEXT NOT NULL,
+    cur_sha256      TEXT NOT NULL,
+    package         TEXT NOT NULL,
+    prev_version    TEXT NOT NULL,
+    cur_version     TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    requires_review INTEGER,
+    anomaly_score   INTEGER,
+    model           TEXT NOT NULL DEFAULT '',
+    result          TEXT NOT NULL DEFAULT '{}',
+    recorded_at     TEXT NOT NULL,
+    reported_at     TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (prev_sha256, cur_sha256)
+);
+
 """
 
 # Applied after _migrate, because an index cannot be created on a column that an
@@ -92,6 +149,7 @@ CREATE INDEX IF NOT EXISTS idx_finding_run ON divergence_finding(run_id);
 CREATE INDEX IF NOT EXISTS idx_finding_key ON divergence_finding(finding_key);
 CREATE INDEX IF NOT EXISTS idx_run_recorded ON divergence_run(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_triage_package ON finding_triage(package);
+CREATE INDEX IF NOT EXISTS idx_delta_pkg ON patch_delta(suite, package, recorded_at);
 """
 
 #: Triage states. These describe what a reviewer concluded about an *artifact*;
@@ -545,4 +603,274 @@ def purge_older_than(conn: sqlite3.Connection, cutoff: datetime) -> int:
     finding on the next run. Use :func:`clear_triage` to drop one explicitly.
     """
     cur = conn.execute("DELETE FROM divergence_run WHERE recorded_at < ?", (cutoff.isoformat(),))
+    # Audit results quote patch text; deltas are sizes, but both are products of
+    # a run and age out with it. patch_state is a baseline and is kept.
+    conn.execute("DELETE FROM patch_audit WHERE recorded_at < ?", (cutoff.isoformat(),))
+    conn.execute("DELETE FROM patch_delta WHERE recorded_at < ?", (cutoff.isoformat(),))
     return cur.rowcount
+
+
+# --------------------------------------------------------------------------
+# Model C: patch-series revision delta
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PatchState:
+    suite: str
+    package: str
+    version: str
+    debian_tar: str
+    debian_sha256: str
+
+
+def load_patch_state(conn: sqlite3.Connection, suite: str) -> dict[str, PatchState]:
+    return {
+        r["package"]: PatchState(
+            r["suite"], r["package"], r["version"], r["debian_tar"], r["debian_sha256"]
+        )
+        for r in conn.execute("SELECT * FROM patch_state WHERE suite=?", (suite,))
+    }
+
+
+def save_patch_state(conn: sqlite3.Connection, state: PatchState) -> None:
+    conn.execute(
+        """INSERT INTO patch_state (suite, package, version, debian_tar, debian_sha256, recorded_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(suite, package) DO UPDATE SET
+             version=excluded.version, debian_tar=excluded.debian_tar,
+             debian_sha256=excluded.debian_sha256, recorded_at=excluded.recorded_at""",
+        (
+            state.suite,
+            state.package,
+            state.version,
+            state.debian_tar,
+            state.debian_sha256,
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class DeltaRecord:
+    id: int
+    recorded_at: str
+    suite: str
+    package: str
+    prev_version: str
+    cur_version: str
+    prev_tar: str
+    cur_tar: str
+    prev_sha256: str
+    cur_sha256: str
+    revision_only: bool
+    new_code_lines: int
+    new_code_files: tuple[str, ...]
+    top_paths: tuple[tuple[str, int], ...]
+    cumulative_lines: int
+    triggers: tuple[str, ...]
+    reported_at: str
+
+
+def _delta_record(r: sqlite3.Row) -> DeltaRecord:
+    return DeltaRecord(
+        id=r["id"],
+        recorded_at=r["recorded_at"],
+        suite=r["suite"],
+        package=r["package"],
+        prev_version=r["prev_version"],
+        cur_version=r["cur_version"],
+        prev_tar=r["prev_tar"],
+        cur_tar=r["cur_tar"],
+        prev_sha256=r["prev_sha256"],
+        cur_sha256=r["cur_sha256"],
+        revision_only=bool(r["revision_only"]),
+        new_code_lines=r["new_code_lines"],
+        new_code_files=tuple(json.loads(r["new_code_files"])),
+        top_paths=tuple((p, n) for p, n in json.loads(r["top_paths"])),
+        cumulative_lines=r["cumulative_lines"],
+        triggers=tuple(json.loads(r["triggers"])),
+        reported_at=r["reported_at"],
+    )
+
+
+def record_patch_delta(
+    conn: sqlite3.Connection,
+    *,
+    suite: str,
+    package: str,
+    prev: PatchState,
+    cur: PatchState,
+    revision_only: bool,
+    new_code_lines: int,
+    new_code_files: Iterable[str],
+    top_paths: Iterable[tuple[str, int]],
+    cumulative_lines: int,
+    triggers: Iterable[str],
+) -> int:
+    """Store one measured pair. Re-measuring the same digests is a no-op."""
+    cur_ = conn.execute(
+        """INSERT OR IGNORE INTO patch_delta
+           (recorded_at, suite, package, prev_version, cur_version, prev_tar, cur_tar,
+            prev_sha256, cur_sha256, revision_only, new_code_lines, new_code_files,
+            top_paths, cumulative_lines, triggers)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            datetime.now(UTC).isoformat(),
+            suite,
+            package,
+            prev.version,
+            cur.version,
+            prev.debian_tar,
+            cur.debian_tar,
+            prev.debian_sha256,
+            cur.debian_sha256,
+            int(revision_only),
+            new_code_lines,
+            json.dumps(list(new_code_files)),
+            json.dumps([list(t) for t in top_paths]),
+            cumulative_lines,
+            json.dumps(list(triggers)),
+        ),
+    )
+    return int(cur_.lastrowid or 0)
+
+
+def cumulative_lines(conn: sqlite3.Connection, suite: str, package: str, since: datetime) -> int:
+    """New code lines a package's series gained in pairs recorded since ``since``."""
+    row = conn.execute(
+        """SELECT COALESCE(SUM(new_code_lines), 0) AS n FROM patch_delta
+           WHERE suite=? AND package=? AND recorded_at >= ?""",
+        (suite, package, since.isoformat()),
+    ).fetchone()
+    return int(row["n"])
+
+
+def load_deltas(
+    conn: sqlite3.Connection,
+    *,
+    suite: str | None = None,
+    since: datetime | None = None,
+    candidates_only: bool = False,
+    unreported_only: bool = False,
+) -> list[DeltaRecord]:
+    sql = "SELECT * FROM patch_delta WHERE 1=1"
+    args: list[object] = []
+    if suite:
+        sql += " AND suite=?"
+        args.append(suite)
+    if since:
+        sql += " AND recorded_at >= ?"
+        args.append(since.isoformat())
+    if candidates_only:
+        sql += " AND triggers <> '[]'"
+    if unreported_only:
+        sql += " AND reported_at = ''"
+    sql += " ORDER BY new_code_lines DESC, id"
+    return [_delta_record(r) for r in conn.execute(sql, args)]
+
+
+def mark_deltas_reported(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
+    now = datetime.now(UTC).isoformat()
+    conn.executemany("UPDATE patch_delta SET reported_at=? WHERE id=?", [(now, i) for i in ids])
+
+
+@dataclass(frozen=True)
+class AuditRecord:
+    prev_sha256: str
+    cur_sha256: str
+    package: str
+    prev_version: str
+    cur_version: str
+    status: str
+    requires_review: bool | None
+    anomaly_score: int | None
+    model: str
+    result: dict[str, object]
+    recorded_at: str
+    reported_at: str
+
+
+AUDITED = "audited"
+OVER_BUDGET = "over_budget"
+AUDIT_FAILED = "failed"
+
+
+def record_audit(
+    conn: sqlite3.Connection,
+    delta: DeltaRecord,
+    *,
+    status: str,
+    requires_review: bool | None = None,
+    anomaly_score: int | None = None,
+    model: str = "",
+    result: dict[str, object] | None = None,
+) -> None:
+    """Attach an audit annotation to a pair. A failed attempt may be retried."""
+    if status not in (AUDITED, OVER_BUDGET, AUDIT_FAILED):
+        raise ValueError(f"unknown audit status: {status}")
+    conn.execute(
+        """INSERT INTO patch_audit
+           (prev_sha256, cur_sha256, package, prev_version, cur_version, status,
+            requires_review, anomaly_score, model, result, recorded_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(prev_sha256, cur_sha256) DO UPDATE SET
+             status=excluded.status, requires_review=excluded.requires_review,
+             anomaly_score=excluded.anomaly_score, model=excluded.model,
+             result=excluded.result, recorded_at=excluded.recorded_at, reported_at=''""",
+        (
+            delta.prev_sha256,
+            delta.cur_sha256,
+            delta.package,
+            delta.prev_version,
+            delta.cur_version,
+            status,
+            None if requires_review is None else int(requires_review),
+            anomaly_score,
+            model,
+            json.dumps(result or {}, sort_keys=True),
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+
+
+def load_audits(conn: sqlite3.Connection, *, unreported_only: bool = False) -> list[AuditRecord]:
+    sql = "SELECT * FROM patch_audit"
+    if unreported_only:
+        sql += " WHERE reported_at = ''"
+    sql += " ORDER BY COALESCE(anomaly_score, 99) DESC, package"
+    return [
+        AuditRecord(
+            r["prev_sha256"],
+            r["cur_sha256"],
+            r["package"],
+            r["prev_version"],
+            r["cur_version"],
+            r["status"],
+            None if r["requires_review"] is None else bool(r["requires_review"]),
+            r["anomaly_score"],
+            r["model"],
+            json.loads(r["result"] or "{}"),
+            r["recorded_at"],
+            r["reported_at"],
+        )
+        for r in conn.execute(sql)
+    ]
+
+
+def audit_keys(conn: sqlite3.Connection, *, include_failed: bool = False) -> set[tuple[str, str]]:
+    """Digest pairs already annotated. Failed attempts are retried unless asked."""
+    sql = "SELECT prev_sha256, cur_sha256, status FROM patch_audit"
+    return {
+        (r["prev_sha256"], r["cur_sha256"])
+        for r in conn.execute(sql)
+        if include_failed or r["status"] != AUDIT_FAILED
+    }
+
+
+def mark_audits_reported(conn: sqlite3.Connection, keys: Iterable[tuple[str, str]]) -> None:
+    now = datetime.now(UTC).isoformat()
+    conn.executemany(
+        "UPDATE patch_audit SET reported_at=? WHERE prev_sha256=? AND cur_sha256=?",
+        [(now, a, b) for a, b in keys],
+    )

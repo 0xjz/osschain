@@ -1,7 +1,9 @@
 """Command line entry point.
 
 Output is CLI text plus local markdown / JSON / self-contained HTML reports.
-No server, and no path that sends findings anywhere.
+No server. The one path that sends anything off the machine is `--notify` on
+`delta` and `audit`: sizes, versions and scores to a private Telegram chat
+(see `report/telegram.py`). Findings themselves stay local.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import traceback
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -704,6 +707,139 @@ def _cmd_purge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _notify_failure(args: argparse.Namespace, job: str, exc: BaseException) -> None:
+    from . import jobs
+    from .report import telegram
+
+    if getattr(args, "notify", False) and telegram.configured():
+        try:
+            telegram.send(jobs.format_failure(job, f"{type(exc).__name__}: {exc}"))
+        except telegram.NotifyError as err:
+            print(f"error: could not report the failure: {err}", file=sys.stderr)
+
+
+def _cmd_delta(args: argparse.Namespace) -> int:
+    """Daily: measure patch-series growth since the last run; report new candidates."""
+    from . import jobs
+    from .report import telegram
+
+    if args.notify and not telegram.configured():
+        raise UsageError("--notify needs TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in the environment")
+    try:
+        summary = jobs.run_delta(
+            suite=args.suite,
+            component=args.component,
+            dist=args.distro,
+            top=args.top,
+            offline=args.offline,
+        )
+    except Exception as exc:
+        _notify_failure(args, f"delta ({args.suite})", exc)
+        traceback.print_exc()
+        return 2  # not 1: delta uses 1 for "candidates found"
+
+    print(
+        f"\n{args.suite}: {summary.monitored} monitored, {len(summary.measured)} measured, "
+        f"{summary.unchanged} unchanged, {summary.baselined} baselined"
+    )
+    for reason, count in sorted(summary.skipped.items(), key=lambda x: -x[1]):
+        print(f"  skipped {count}: {reason}")
+
+    since = datetime.now(UTC) - timedelta(days=7)
+    with db.connect() as conn:
+        candidates = db.load_deltas(
+            conn, suite=args.suite, candidates_only=True, unreported_only=True
+        )
+        week = db.load_deltas(conn, suite=args.suite, since=since)
+    if not candidates:
+        print("no new candidates")
+        return 0
+
+    text = jobs.format_delta_report(summary, candidates, week)
+    print("\n" + text)
+    if args.notify:
+        try:
+            telegram.send(text)
+        except telegram.NotifyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        with db.connect() as conn:
+            db.mark_deltas_reported(conn, [d.id for d in candidates])
+    return 1
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    """Weekly: annotate un-audited candidates with a tool-less `claude -p` read."""
+    from . import jobs
+    from .report import telegram
+
+    if args.notify and not telegram.configured():
+        raise UsageError("--notify needs TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in the environment")
+    try:
+        summary = jobs.run_audit(max_items=args.max, model=args.model, offline=args.offline)
+    except Exception as exc:
+        _notify_failure(args, "audit", exc)
+        traceback.print_exc()
+        return 2  # not 1: delta uses 1 for "candidates found"
+
+    since = datetime.now(UTC) - timedelta(days=7)
+    with db.connect() as conn:
+        week = db.load_deltas(conn, since=since)
+    text = jobs.format_audit_report(summary, week)
+    print("\n" + text)
+    if args.notify:
+        try:
+            telegram.send(text)
+        except telegram.NotifyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        with db.connect() as conn:
+            db.mark_audits_reported(
+                conn,
+                [(d.prev_sha256, d.cur_sha256) for d, _a in summary.audited]
+                + [(d.prev_sha256, d.cur_sha256) for d in summary.over_budget],
+            )
+    return 0
+
+
+def _cmd_candidates(args: argparse.Namespace) -> int:
+    """Read-only: candidates and their audit annotations, for a human to work from."""
+    since = datetime.now(UTC) - timedelta(days=args.days)
+    with db.connect() as conn:
+        rows = db.load_deltas(conn, suite=args.suite or None, since=since, candidates_only=True)
+        audits = {(a.prev_sha256, a.cur_sha256): a for a in db.load_audits(conn)}
+    if not rows:
+        print(f"no candidates in the last {args.days} days")
+        return 0
+    for d in rows:
+        kind = " revision-only" if d.revision_only else ""
+        print(
+            f"{d.recorded_at[:10]}  {d.suite:8} {d.package} {d.prev_version} -> {d.cur_version}"
+            f"{kind}\n    +{d.new_code_lines} code lines, cumulative {d.cumulative_lines}, "
+            f"triggers: {', '.join(d.triggers)}"
+        )
+        for path in d.new_code_files[:10]:
+            print(f"    new file   {path}")
+        for path, n in d.top_paths:
+            print(f"    +{n:<6}    {path}")
+        audit = audits.get((d.prev_sha256, d.cur_sha256))
+        if audit is None:
+            print("    audit: not yet")
+        elif audit.status != db.AUDITED:
+            print(f"    audit: {audit.status}")
+        else:
+            print(
+                f"    audit: anomaly_score {audit.anomaly_score}/10, "
+                f"requires_review={audit.requires_review} ({audit.recorded_at[:10]})"
+            )
+            if args.detail:
+                print(f"      {audit.result.get('summary', '')}")
+                for obs in audit.result.get("observations", []) or []:  # type: ignore[union-attr]
+                    print(f"      [{obs.get('question')}] {obs.get('location')}: {obs.get('note')}")
+        print()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="osschain", description=__doc__)
     p.add_argument("--offline", action="store_true", help="use only cached data")
@@ -832,6 +968,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="which Debian-family archive to read",
     )
     q.set_defaults(func=_cmd_queue)
+
+    de = sub.add_parser(
+        "delta", help="daily: measure patch-series growth per revision and report candidates"
+    )
+    de.add_argument("--suite", default="sid")
+    de.add_argument("--distro", choices=("debian", "ubuntu"), default="debian")
+    de.add_argument("--component", default="main")
+    de.add_argument("--top", type=int, default=1000, help="most-installed source packages")
+    de.add_argument("--notify", action="store_true", help="send new candidates to Telegram")
+    de.set_defaults(func=_cmd_delta)
+
+    au = sub.add_parser("audit", help="weekly: annotate un-audited candidates via claude -p")
+    au.add_argument("--max", type=int, default=10, help="most candidates per run")
+    au.add_argument("--model", default="", help="model for claude -p (default: its default)")
+    au.add_argument("--notify", action="store_true", help="send the summary to Telegram")
+    au.set_defaults(func=_cmd_audit)
+
+    ca = sub.add_parser("candidates", help="list patch-series candidates and audit notes")
+    ca.add_argument("--suite", default=None, help="limit to one suite (default: all)")
+    ca.add_argument("--days", type=int, default=90)
+    ca.add_argument("--detail", action="store_true", help="include audit observations")
+    ca.set_defaults(func=_cmd_candidates)
 
     g = sub.add_parser("purge", help="delete stored runs older than N days (retention path)")
     g.add_argument("--days", type=int, default=90)

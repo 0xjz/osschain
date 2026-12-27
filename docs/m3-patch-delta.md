@@ -148,3 +148,66 @@ Results:
    by default metapackages' `Depends`.
 5. LLM audit is a **T2 annotator** on the top of the queue: optional, never
    required for the pipeline to run, never able to lower a priority.
+
+## In operation (2026-12-27)
+
+Points 2, 3 and 5 are now running as two unattended jobs. Point 3's suite
+problem is avoided rather than fixed: the new tables are keyed by suite from the
+start, while `divergence_run` (T1a/T1b) is still keyed by package only.
+
+| job | clock | what it does | model |
+|---|---|---|---|
+| `osschain delta --suite sid --notify` | daily 08:00 | measures every monitored package whose `.debian.tar.*` digest moved since the last run, then reports new candidates | none |
+| `osschain audit --notify` | Sundays 10:00 | annotates candidates that have not been audited, then sends a heartbeat | `claude -p`, no tools |
+
+`scripts/cron-job.zsh` is the cron entry point. It sources `~/.zshrc` for
+`TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` and `PATH`, holds a per-job `flock`, and
+logs to `data/logs/` with 30-day retention.
+
+**Population.** The popcon top 1,000 in sid main, limited to 3.0 (quilt): 886
+packages, the same set as Experiment 1. The first run only records a baseline;
+it took 17 s with a warm cache.
+
+**Pairs.** Each pair is the last revision this job saw against the current
+one. A missed day costs nothing; the next pair just spans two uploads. When the
+earlier tarball is no longer in the local cache, it is fetched from
+snapshot.debian.org. That fallback was tested live by rewinding anacron's
+baseline to 2.3-45.
+
+**Triggers.** The thresholds come from the two-year measurement above:
+- `new_code_lines`: 300 or more new code lines in one pair.
+- `revision_only_new_code_file`: a new code file in a pair where only the Debian
+  revision changed.
+- `cumulative_new_code_lines`: 300 or more new code lines over 90 days. It fires
+  only when the pair itself trips neither of the other two.
+
+Expected volume is about 1.2 candidates a week.
+
+**What leaves the machine.**
+- *Telegram:* package, versions, line and file counts, new file paths, trigger
+  names, the candidate's rank in its week and, for audits, the score.
+- *The audit model:* the redacted document only.
+- Patch text, audit observations, names and emails stay in SQLite and are read
+  with `osschain candidates [--detail]`.
+
+**Audit isolation.**
+- Flags: `--tools ""`, `--safe-mode`, `--strict-mcp-config`,
+  `--no-session-persistence`.
+- Each audit runs in a fresh session from an empty working directory.
+- The document is sent on stdin between random boundary markers.
+- Results are cached per pair of digests.
+- A document over 6,000 lines is not sent. It is recorded as `over_budget`
+  and reported as needing a human read.
+
+**An audit never clears a candidate.** The daily report has already been sent
+before any audit runs, and no code path reads an audit result to remove a
+candidate. A document written to talk the model into a low score can only
+change the number shown next to the candidate.
+
+**End-to-end check.** The real 2.3-45 -> 2.3-46 documents went through
+`ask_claude`. The result was `anomaly_score` 9 with `requires_review` set, and
+the summary describes the time-seeded `/tmp/anacron-*` file whose content
+becomes the executed command. A one-word typo-fix control scored 0.
+
+**Side observation.** 2.3-53.1, the fixed revision, still adds `base64.c` (260
+lines) relative to 2.3-45.
