@@ -28,6 +28,17 @@ from osschain.report import telegram
 from osschain.store import db
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Provenance fetches citations over HTTP; no test may reach the network."""
+
+    def refuse(*_a, **_k):
+        raise AssertionError("network access in an offline test")
+
+    monkeypatch.setattr(httpx, "get", refuse)
+    monkeypatch.setattr(httpx, "stream", refuse)
+
+
 @pytest.fixture
 def anacron(tmp_path) -> dict[str, Path]:
     out: dict[str, Path] = {}
@@ -373,3 +384,149 @@ def test_unconfigured_telegram_is_refused_up_front(monkeypatch):
     assert not telegram.configured()
     with pytest.raises(telegram.NotifyError):
         telegram.send("x")
+
+
+# --------------------------------------------------------------------------
+# cited-upstream provenance
+# --------------------------------------------------------------------------
+
+from osschain.collect import commits  # noqa: E402
+
+GH = "https://github.com/example/proj/commit/" + "a" * 40
+
+
+def _cited_patch(url: str, path: str, lines: list[str]) -> bytes:
+    body = "\n".join(f"+{line}" for line in lines)
+    return (
+        f"Description: fix\nOrigin: upstream, {url}\n---\n"
+        f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n"
+    ).encode()
+
+
+def _upstream(path: str, lines: list[str]) -> str:
+    body = "\n".join(f"+{line}" for line in lines)
+    return f"From x\n---\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n"
+
+
+def test_citations_are_read_from_the_header_only():
+    patch = (
+        "Origin: upstream, " + GH + "\n"
+        "Bug: https://gitlab.gnome.org/GNOME/glib/-/commit/" + "b" * 12 + "\n"
+        "Applied-Upstream: https://git.savannah.gnu.org/cgit/grep.git/commit/?id=" + "c" * 40 + "\n"
+        "--- a/x.c\n+++ b/x.c\n@@ -0,0 +1 @@\n"
+        "+/* see https://github.com/other/repo/commit/" + "d" * 40 + " */\n"
+    ).encode()
+    found = {c.repo: c.patch_url for c in commits.cited_commits(patch)}
+    assert found == {
+        "github.com/example/proj": GH + ".patch",
+        "gitlab.gnome.org/GNOME/glib": "https://gitlab.gnome.org/GNOME/glib/-/commit/"
+        + "b" * 12
+        + ".patch",
+        "git.savannah.gnu.org/cgit/grep.git": "https://git.savannah.gnu.org/cgit/grep.git/patch/?id="
+        + "c" * 40,
+    }
+
+
+def test_every_new_line_lands_in_exactly_one_bucket():
+    old = patchdelta.profile({"keep.patch": _patch("src/a.c", ["int carried;"])})
+    patches = {
+        "keep.patch": _patch("src/a.c", ["int carried;"]),
+        "backport.patch": _cited_patch(GH, "src/b.c", ["int up1;", "int up2;", "int extra;"]),
+        "local.patch": _patch("src/c.c", ["int mine;"]),
+        "dead.patch": _cited_patch(GH.replace("a", "e"), "src/d.c", ["int gone;"]),
+    }
+    cited = {
+        "backport.patch": [("github.com/example/proj", _upstream("b.c", ["int up1;", "int up2;"]))],
+        "dead.patch": [("github.com/example/proj", None)],
+    }
+    result = patchdelta.provenance(patches, old, cited)
+
+    assert (result.found, result.not_found, result.uncited, result.unfetched) == (2, 1, 1, 1)
+    assert result.new_lines == 5
+    assert result.new_lines == patchdelta.delta(old, patchdelta.profile(patches)).new_code_lines
+    assert result.repos == ("github.com/example/proj",)
+
+
+def test_the_anacron_backdoor_cites_no_upstream(anacron):
+    old = _series(anacron["2.3-45"])
+    result = patchdelta.provenance(ubuntu.read_debian_patches(anacron["2.3-46"]), old, {})
+    assert (result.new_lines, result.uncited, result.found) == (1456, 1456, 0)
+
+
+def test_a_dead_citation_is_remembered(monkeypatch):
+    calls = []
+
+    class Gone:
+        status_code = 404
+        content = b""
+        text = ""
+
+    def get(url, **_kw):
+        calls.append(url)
+        return Gone()
+
+    monkeypatch.setattr(httpx, "get", get)
+    (commit,) = commits.cited_commits(_cited_patch(GH, "x.c", ["int x;"]))
+    assert commits.fetch_commit_patch(commit) is None
+    assert commits.fetch_commit_patch(commit) is None
+    assert len(calls) == 1
+
+
+def test_an_html_page_is_not_a_patch(monkeypatch):
+    class Page:
+        status_code = 200
+        content = b"<html>sign in</html>"
+        text = "<html>sign in</html>"
+
+    monkeypatch.setattr(httpx, "get", lambda *_a, **_k: Page())
+    (commit,) = commits.cited_commits(_cited_patch(GH, "x.c", ["int x;"]))
+    assert commits.fetch_commit_patch(commit) is None
+
+
+def test_telegram_line_leaves_out_repository_names():
+    value = {"new_lines": 10, "found": 10, "repos": ["github.com/someone/tool"]}
+    assert "someone" not in jobs.format_provenance(value, with_repos=False)
+    assert "github.com/someone/tool" in jobs.format_provenance(value)
+
+
+# --------------------------------------------------------------------------
+# candidate triage
+# --------------------------------------------------------------------------
+
+
+def test_a_settled_candidate_leaves_the_list_and_can_return(monkeypatch, anacron, capsys):
+    from osschain import cli
+
+    record = _measured_candidate(monkeypatch, anacron)
+    assert cli.main(["candidates", "--accept", str(record.id), "--reason", "upstream"]) == 0
+    capsys.readouterr()
+
+    cli.main(["candidates"])
+    assert "anacron" not in capsys.readouterr().out
+    cli.main(["candidates", "--all"])
+    assert "triage: accepted - upstream" in capsys.readouterr().out
+
+    cli.main(["candidates", "--reopen", str(record.id)])
+    capsys.readouterr()
+    cli.main(["candidates"])
+    assert "anacron 2.3-45 -> 2.3-46" in capsys.readouterr().out
+
+
+def test_an_older_database_gains_the_provenance_column(isolated_data):
+    import sqlite3
+
+    path = isolated_data / "db" / "osschain.sqlite3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """CREATE TABLE patch_delta (id INTEGER PRIMARY KEY, recorded_at TEXT, suite TEXT,
+           package TEXT, prev_version TEXT, cur_version TEXT, prev_tar TEXT, cur_tar TEXT,
+           prev_sha256 TEXT, cur_sha256 TEXT, revision_only INTEGER, new_code_lines INTEGER,
+           new_code_files TEXT, top_paths TEXT, cumulative_lines INTEGER, triggers TEXT,
+           reported_at TEXT, UNIQUE (suite, package, prev_sha256, cur_sha256))"""
+    )
+    conn.commit()
+    conn.close()
+    with db.connect() as conn:
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(patch_delta)")}
+    assert "provenance" in columns

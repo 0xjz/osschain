@@ -14,7 +14,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -117,7 +117,22 @@ CREATE TABLE IF NOT EXISTS patch_delta (
     cumulative_lines INTEGER NOT NULL DEFAULT 0,
     triggers         TEXT NOT NULL DEFAULT '[]',
     reported_at      TEXT NOT NULL DEFAULT '',
+    provenance       TEXT NOT NULL DEFAULT '{}',
     UNIQUE (suite, package, prev_sha256, cur_sha256)
+);
+
+-- A reviewer's conclusion about one candidate pair, keyed like patch_audit by
+-- the two digests. About the artifact, never about a person. Kept separate
+-- from patch_delta so a database pulled from a server can be replaced without
+-- losing decisions made locally (scripts/audit-remote.zsh carries it over).
+CREATE TABLE IF NOT EXISTS patch_triage (
+    prev_sha256 TEXT NOT NULL,
+    cur_sha256  TEXT NOT NULL,
+    package     TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (prev_sha256, cur_sha256)
 );
 
 -- An audit annotation on one revision pair, keyed by the two digests so the same
@@ -203,6 +218,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "basis" not in runs:
         conn.execute("ALTER TABLE divergence_run ADD COLUMN basis TEXT NOT NULL DEFAULT 'git'")
     _widen_run_uniqueness(conn)
+    deltas = {row["name"] for row in conn.execute("PRAGMA table_info(patch_delta)")}
+    if deltas and "provenance" not in deltas:
+        conn.execute("ALTER TABLE patch_delta ADD COLUMN provenance TEXT NOT NULL DEFAULT '{}'")
 
 
 def _widen_run_uniqueness(conn: sqlite3.Connection) -> None:
@@ -670,6 +688,7 @@ class DeltaRecord:
     cumulative_lines: int
     triggers: tuple[str, ...]
     reported_at: str
+    provenance: dict[str, object] = field(default_factory=dict)
 
 
 def _delta_record(r: sqlite3.Row) -> DeltaRecord:
@@ -691,6 +710,7 @@ def _delta_record(r: sqlite3.Row) -> DeltaRecord:
         cumulative_lines=r["cumulative_lines"],
         triggers=tuple(json.loads(r["triggers"])),
         reported_at=r["reported_at"],
+        provenance=json.loads(r["provenance"] or "{}"),
     )
 
 
@@ -768,6 +788,53 @@ def load_deltas(
         sql += " AND reported_at = ''"
     sql += " ORDER BY new_code_lines DESC, id"
     return [_delta_record(r) for r in conn.execute(sql, args)]
+
+
+def set_delta_provenance(conn: sqlite3.Connection, delta_id: int, value: dict[str, object]) -> None:
+    conn.execute(
+        "UPDATE patch_delta SET provenance=? WHERE id=?",
+        (json.dumps(value, sort_keys=True), delta_id),
+    )
+
+
+def settle_candidate(
+    conn: sqlite3.Connection,
+    delta: DeltaRecord,
+    *,
+    state: str,
+    reason: str = "",
+) -> None:
+    """Record what a reviewer concluded about a candidate pair; OPEN reopens it."""
+    if state == OPEN:
+        conn.execute(
+            "DELETE FROM patch_triage WHERE prev_sha256=? AND cur_sha256=?",
+            (delta.prev_sha256, delta.cur_sha256),
+        )
+        return
+    if state not in SETTLED_STATES:
+        raise ValueError(f"unknown triage state: {state}")
+    conn.execute(
+        """INSERT INTO patch_triage (prev_sha256, cur_sha256, package, state, reason, recorded_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(prev_sha256, cur_sha256) DO UPDATE SET
+             state=excluded.state, reason=excluded.reason, recorded_at=excluded.recorded_at""",
+        (
+            delta.prev_sha256,
+            delta.cur_sha256,
+            delta.package,
+            state,
+            reason,
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+
+
+def candidate_triage(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, str]]:
+    """(prev, cur digest) -> (state, reason) for every settled candidate."""
+    return {
+        (r["prev_sha256"], r["cur_sha256"]): (r["state"], r["reason"])
+        for r in conn.execute("SELECT * FROM patch_triage")
+    }
 
 
 def mark_deltas_reported(conn: sqlite3.Connection, ids: Iterable[int]) -> None:

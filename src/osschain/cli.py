@@ -802,26 +802,69 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _settle_candidate(args: argparse.Namespace) -> int:
+    action = next(
+        (state, ident)
+        for state, ident in (
+            (db.ACCEPTED, args.accept),
+            (db.REVIEWED, args.reviewed),
+            (db.OPEN, args.reopen),
+        )
+        if ident is not None
+    )
+    state, ident = action
+    with db.connect() as conn:
+        delta = next((d for d in db.load_deltas(conn) if d.id == ident), None)
+        if delta is None:
+            raise UsageError(f"no candidate with id {ident}")
+        db.settle_candidate(conn, delta, state=state, reason=args.reason)
+    label = "reopened" if state == db.OPEN else state
+    print(f"{label}: {delta.package} {delta.prev_version} -> {delta.cur_version}")
+    return 0
+
+
 def _cmd_candidates(args: argparse.Namespace) -> int:
-    """Read-only: candidates and their audit annotations, for a human to work from."""
+    """Candidates and their annotations; also records a reviewer's conclusion.
+
+    Listing is read-only. `--accept/--reviewed/--reopen ID` writes triage state
+    only - the same separation as `osschain queue`: nothing here scans or fetches.
+    """
+    if args.accept is not None or args.reviewed is not None or args.reopen is not None:
+        return _settle_candidate(args)
+    from . import jobs
+
     since = datetime.now(UTC) - timedelta(days=args.days)
     with db.connect() as conn:
         rows = db.load_deltas(conn, suite=args.suite or None, since=since, candidates_only=True)
         audits = {(a.prev_sha256, a.cur_sha256): a for a in db.load_audits(conn)}
-    if not rows:
-        print(f"no candidates in the last {args.days} days")
-        return 0
+        settled = db.candidate_triage(conn)
+    hidden = 0
+    shown = []
     for d in rows:
+        if (d.prev_sha256, d.cur_sha256) in settled and not args.all:
+            hidden += 1
+        else:
+            shown.append(d)
+    if not shown:
+        print(f"no open candidates in the last {args.days} days ({hidden} settled, --all shows)")
+        return 0
+    for d in shown:
         kind = " revision-only" if d.revision_only else ""
         print(
-            f"{d.recorded_at[:10]}  {d.suite:8} {d.package} {d.prev_version} -> {d.cur_version}"
-            f"{kind}\n    +{d.new_code_lines} code lines, cumulative {d.cumulative_lines}, "
+            f"[{d.id}] {d.recorded_at[:10]}  {d.suite} {d.package} "
+            f"{d.prev_version} -> {d.cur_version}{kind}\n"
+            f"    +{d.new_code_lines} code lines, cumulative {d.cumulative_lines}, "
             f"triggers: {', '.join(d.triggers)}"
         )
+        decision = settled.get((d.prev_sha256, d.cur_sha256))
+        if decision:
+            print(f"    triage: {decision[0]}" + (f" - {decision[1]}" if decision[1] else ""))
         for path in d.new_code_files[:10]:
             print(f"    new file   {path}")
         for path, n in d.top_paths:
             print(f"    +{n:<6}    {path}")
+        if d.provenance:
+            print(f"    {jobs.format_provenance(d.provenance)}")
         audit = audits.get((d.prev_sha256, d.cur_sha256))
         if audit is None:
             print("    audit: not yet")
@@ -837,6 +880,8 @@ def _cmd_candidates(args: argparse.Namespace) -> int:
                 for obs in audit.result.get("observations", []) or []:  # type: ignore[union-attr]
                     print(f"      [{obs.get('question')}] {obs.get('location')}: {obs.get('note')}")
         print()
+    if hidden:
+        print(f"({hidden} settled candidate(s) hidden; --all shows them)")
     return 0
 
 
@@ -989,6 +1034,12 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("--suite", default=None, help="limit to one suite (default: all)")
     ca.add_argument("--days", type=int, default=90)
     ca.add_argument("--detail", action="store_true", help="include audit observations")
+    ca.add_argument("--all", action="store_true", help="include settled candidates")
+    settle = ca.add_mutually_exclusive_group()
+    settle.add_argument("--accept", type=int, metavar="ID", help="the update is explained")
+    settle.add_argument("--reviewed", type=int, metavar="ID", help="looked at, not resolved")
+    settle.add_argument("--reopen", type=int, metavar="ID", help="return to the open list")
+    ca.add_argument("--reason", default="", help="why, for the next reviewer")
     ca.set_defaults(func=_cmd_candidates)
 
     g = sub.add_parser("purge", help="delete stored runs older than N days (retention path)")

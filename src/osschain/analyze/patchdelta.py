@@ -146,3 +146,106 @@ def triggers(d: Delta, *, revision_only: bool, cumulative_lines: int) -> tuple[s
     if not fired and d.new_code_lines and cumulative_lines >= LINE_THRESHOLD:
         fired.append(CUMULATIVE)
     return tuple(fired)
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """How much of a pair's new code is published at the commits its patches cite.
+
+    Every new line lands in exactly one bucket, so the five counts add up to
+    `new_lines`, which equals `Delta.new_code_lines` for the same pair.
+
+    `found` means "present at the cited URL", which the patch author chose (see
+    `collect/commits.py` for why that is weaker than it sounds). It is reported
+    next to the candidate and never used to remove one.
+    """
+
+    new_lines: int
+    #: In a patch whose cited commit was fetched, and present in that commit.
+    found: int
+    #: In a patch whose cited commit was fetched, but absent from it.
+    not_found: int
+    #: In a patch that cites no commit this check can read.
+    uncited: int
+    #: In a patch whose citation could not be fetched.
+    unfetched: int
+    #: Repositories the found lines came from, for a human to recognise.
+    repos: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "new_lines": self.new_lines,
+            "found": self.found,
+            "not_found": self.not_found,
+            "uncited": self.uncited,
+            "unfetched": self.unfetched,
+            "repos": list(self.repos),
+        }
+
+
+def _commit_added(text: str) -> Counter[str]:
+    return Counter(
+        line[1:].rstrip()
+        for line in text.splitlines()
+        if line.startswith("+") and not line.startswith("+++") and line[1:].strip()
+    )
+
+
+def provenance(
+    patches: dict[str, bytes],
+    old: PatchProfile,
+    cited: dict[str, list[tuple[str, str | None]]],
+) -> Provenance:
+    """Attribute each new line to the commit its own patch cites, if any.
+
+    ``cited`` maps a patch name to ``(repo, commit patch text or None)`` for
+    every commit that patch cites. Lines already carried by the old series are
+    consumed first, in series order, so only the lines this revision adds are
+    counted.
+    """
+    remaining = {path: Counter(c) for path, c in old.added.items()}
+    found = not_found = uncited = unfetched = 0
+    repos: set[str] = set()
+    for name, content in patches.items():
+        new_here: list[str] = []
+        for hunk in parse_unified_diff(name, content):
+            if hunk.reach < Reach.SOURCE:
+                continue
+            carried = remaining.setdefault(normalise_path(hunk.path), Counter())
+            for line in hunk.added:
+                if not line.strip():
+                    continue
+                if carried[line] > 0:
+                    carried[line] -= 1
+                else:
+                    new_here.append(line.rstrip())
+        if not new_here:
+            continue
+        citations = cited.get(name, [])
+        texts = [(repo, text) for repo, text in citations if text is not None]
+        if not citations:
+            uncited += len(new_here)
+            continue
+        if not texts:
+            unfetched += len(new_here)
+            continue
+        upstream: Counter[str] = Counter()
+        for _repo, text in texts:
+            upstream |= _commit_added(text)
+        hit = 0
+        for line in new_here:
+            if upstream[line] > 0:
+                upstream[line] -= 1
+                hit += 1
+        found += hit
+        not_found += len(new_here) - hit
+        if hit:
+            repos.update(repo for repo, _t in texts)
+    return Provenance(
+        new_lines=found + not_found + uncited + unfetched,
+        found=found,
+        not_found=not_found,
+        uncited=uncited,
+        unfetched=unfetched,
+        repos=tuple(sorted(repos)),
+    )

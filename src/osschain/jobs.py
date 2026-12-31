@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .analyze import auditdoc, patchdelta
-from .collect import popcon, snapshot, ubuntu
+from .collect import commits, popcon, snapshot, ubuntu
 from .paths import cache_dir
 from .store import db
 
@@ -156,10 +156,9 @@ def run_delta(
                 db.save_patch_state(conn, current)
             continue
 
-        measured = patchdelta.delta(
-            patchdelta.profile(ubuntu.read_debian_patches(old_tar)),
-            patchdelta.profile(ubuntu.read_debian_patches(new_tar)),
-        )
+        old_profile = patchdelta.profile(ubuntu.read_debian_patches(old_tar))
+        new_patches = ubuntu.read_debian_patches(new_tar)
+        measured = patchdelta.delta(old_profile, patchdelta.profile(new_patches))
         revision_only = patchdelta.is_revision_only(previous.version, src.version)
         with db.connect() as conn:
             cumulative = (
@@ -182,6 +181,12 @@ def run_delta(
                 triggers=fired,
             )
             db.save_patch_state(conn, current)
+        if fired and row_id:
+            # Only for candidates: a handful a week, each a few HTTP requests.
+            cited = cited_provenance(new_patches, old_profile, offline=offline)
+            with db.connect() as conn:
+                db.set_delta_provenance(conn, row_id, cited.as_dict())
+        with db.connect() as conn:
             record = next((d for d in db.load_deltas(conn, suite=suite) if d.id == row_id), None)
         if record is not None:
             summary.measured.append(record)
@@ -191,6 +196,43 @@ def run_delta(
                 f"+{measured.new_code_lines} lines, {len(measured.new_code_files)} new files{mark}"
             )
     return summary
+
+
+def cited_provenance(
+    patches: dict[str, bytes], old: patchdelta.PatchProfile, *, offline: bool = False
+) -> patchdelta.Provenance:
+    """Fetch every commit the series cites and attribute the new lines to them."""
+    cited: dict[str, list[tuple[str, str | None]]] = {}
+    for name, content in patches.items():
+        found = commits.cited_commits(content)
+        if found:
+            cited[name] = [(c.repo, commits.fetch_commit_patch(c, offline=offline)) for c in found]
+    return patchdelta.provenance(patches, old, cited)
+
+
+def format_provenance(value: dict[str, object], *, with_repos: bool = True) -> str:
+    """One line for a report. Says where lines are published, not that they are fine.
+
+    Repository names are left out of anything sent off the machine: a personal
+    repository's path is a person's handle.
+    """
+    if not value:
+        return ""
+    total = int(value.get("new_lines", 0) or 0)  # type: ignore[call-overload]
+    found = int(value.get("found", 0) or 0)  # type: ignore[call-overload]
+    repos = ", ".join(value.get("repos", []) or [])  # type: ignore[arg-type]
+    parts = [f"cited upstream: {found} of {total} new lines found at the cited commits"]
+    if repos and with_repos:
+        parts[0] += f" ({repos})"
+    for key, label in (
+        ("not_found", "absent from the cited commit"),
+        ("uncited", "in patches citing no commit"),
+        ("unfetched", "citation not fetchable"),
+    ):
+        n = int(value.get(key, 0) or 0)  # type: ignore[call-overload]
+        if n:
+            parts.append(f"{n} {label}")
+    return "; ".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -222,6 +264,8 @@ def format_delta_report(
         if d.new_code_files:
             lines.append(f"   new: {', '.join(d.new_code_files[:3])}")
         lines.append(f"   triggers: {', '.join(d.triggers)}; {_rank_in_week(d, week)}")
+        if d.provenance:
+            lines.append(f"   {format_provenance(d.provenance, with_repos=False)}")
     lines += ["", f"local detail: osschain candidates --suite {summary.suite}"]
     return "\n".join(lines)
 
@@ -348,6 +392,32 @@ def ask_claude(document: str, *, model: str = "", timeout: int = 900) -> dict[st
     return _parse_answer(proc.stdout)
 
 
+def backfill_provenance(*, offline: bool = False) -> int:
+    """Attribute candidates recorded before provenance existed, or while offline."""
+    with db.connect() as conn:
+        missing = [d for d in db.load_deltas(conn, candidates_only=True) if not d.provenance]
+    done = 0
+    for delta in missing:
+        prev = db.PatchState(
+            delta.suite, delta.package, delta.prev_version, delta.prev_tar, delta.prev_sha256
+        )
+        cur = db.PatchState(
+            delta.suite, delta.package, delta.cur_version, delta.cur_tar, delta.cur_sha256
+        )
+        old_tar, new_tar = _tarball_for(prev, offline=offline), _tarball_for(cur, offline=offline)
+        if old_tar is None or new_tar is None:
+            continue
+        value = cited_provenance(
+            ubuntu.read_debian_patches(new_tar),
+            patchdelta.profile(ubuntu.read_debian_patches(old_tar)),
+            offline=offline,
+        ).as_dict()
+        with db.connect() as conn:
+            db.set_delta_provenance(conn, delta.id, value)
+        done += 1
+    return done
+
+
 @dataclass
 class AuditSummary:
     audited: list[tuple[db.DeltaRecord, dict[str, object]]] = field(default_factory=list)
@@ -366,6 +436,7 @@ def run_audit(
     """Annotate candidates not yet audited, largest first."""
     ask = ask or (lambda doc: ask_claude(doc, model=model))
     summary = AuditSummary()
+    backfill_provenance(offline=offline)
     with db.connect() as conn:
         done = db.audit_keys(conn)
         pending = [

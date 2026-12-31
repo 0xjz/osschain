@@ -211,3 +211,31 @@ becomes the executed command. A one-word typo-fix control scored 0.
 
 **Side observation.** 2.3-53.1, the fixed revision, still adds `base64.c` (260
 lines) relative to 2.3-45.
+
+### Cited-upstream provenance and triage (2026-12-31)
+
+The first live candidate was apache2 2.4.72-1 -> 2.4.72-2: a revision-only pair
+that adds a new mod_ssl test file. The audit gave it `anomaly_score` 4. Settling
+it by hand meant fetching the three upstream commits its patch headers cite and
+checking each added line against them. That check is now automated, and the
+daily job runs it for every candidate.
+
+- `collect/commits.py` reads commit URLs from patch headers only (GitHub,
+  GitLab `/-/commit/`, cgit `commit/?id=`) and fetches each commit as a patch.
+  Responses are cached, and so are 404s.
+- `patchdelta.provenance` puts each new line into exactly one bucket: `found`
+  at the cited commit, `not_found` there, `uncited`, or `unfetched`. The
+  buckets add up to `new_code_lines`.
+- apache2: **233 of 233** lines were found at github.com/apache/httpd, the
+  same result as the manual check. anacron 2.3-46: **1,456 of 1,456 uncited**.
+- **A citation is the patch author's claim, not a fact about upstream.**
+  GitHub serves a commit that exists only in a fork under the parent
+  repository's URL. A match therefore says the lines are published at that
+  URL. It is shown next to the candidate and never removes one.
+- Telegram gets the counts only. Repository paths can be a person's handle, so
+  they appear only in the local `osschain candidates` output.
+
+`osschain candidates --accept|--reviewed|--reopen ID --reason ...` records a
+decision about the artifact. Settled candidates are hidden unless `--all` is
+given. `scripts/audit-remote.zsh` keeps local audits and decisions when it
+replaces the database pulled from the server.
